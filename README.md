@@ -42,7 +42,9 @@ program.
 At runtime the plugin needs only libraries that OBS itself already provides:
 libobs, FFmpeg 5.1 or newer (`libavformat`, `libavcodec`, `libavutil`,
 `libswresample` and `libswscale`), the C/C++ runtime and, on Windows, OBS's
-`srt.dll`. It does not need a system libsrt, libssl/libcrypto, or `srtla_rec`.
+`srt.dll`. On Linux and macOS the embedded libsrt is linked against the
+system OpenSSL 3 `libcrypto`, which OBS itself pulls in on those platforms.
+No system libsrt and no `srtla_rec` are needed.
 
 ## Build on Linux
 
@@ -69,13 +71,16 @@ To build the plugin again after setup, use:
 ```
 
 The plugin is written to `build_x86_64/obs-srtla-source.so`. This single
-module contains the SRTLA receiver and libsrt. To confirm that it is
-self-contained, check that no libsrt, libssl or libcrypto library appears in
-its dependencies:
+module contains the SRTLA receiver and libsrt; its shared-library dependencies
+are the FFmpeg, OpenSSL and C/C++ runtime libraries only. To confirm that no
+static libsrt copy leaked into them as a shared dependency:
 
 ```sh
 readelf -d build_x86_64/obs-srtla-source.so | grep NEEDED
 ```
+
+Only `libobs`, the `av*`/`sw*` FFmpeg libraries, `libcrypto.so.3` and the
+system C/C++ runtime should be listed — no `libsrt`.
 
 The preset builds in `Release` mode and strips the module after linking, so
 the output is a production binary of about 6 MB with no debug info. To keep
@@ -275,6 +280,8 @@ install -Dm755 build_x86_64/obs-srtla-source.so \
 install -Dm644 -t "$PLUGIN_DIR/data/locale" data/locale/*.ini
 ```
 
+`./scripts/install.sh` from the repository performs the same steps.
+
 OBS shows the plugin in Czech when its interface language is set to Czech,
 and falls back to English for any missing text.
 
@@ -435,14 +442,14 @@ and of the embedded SRTLA revision under AGPL-3.0 terms. The upstream license
 text is fetched with the sources at
 `build_x86_64/_deps/srtla-src/LICENSE`.
 
-On Linux the plugin also statically embeds Haivision libsrt (MPL-2.0, license
-at `build_x86_64/srt_external-prefix/src/srt_external/LICENSE`) and OpenSSL 3
-`libcrypto` (Apache-2.0). On Windows it statically embeds wepoll
-(BSD-2-Clause) and links dynamically to OBS's libsrt. All of these licenses
+On Linux and macOS the plugin also statically embeds Haivision libsrt
+(MPL-2.0, license at
+`build_x86_64/srt_external-prefix/src/srt_external/LICENSE`) and links
+against the system OpenSSL 3 `libcrypto` (Apache-2.0). On Windows it
+statically embeds wepoll (BSD-2-Clause) and links dynamically to OBS's
+libsrt. All of these licenses
 are compatible with distributing the combined binary under AGPL-3.0. When
 distributing it, include their license notices and make the libsrt source for
 the embedded release available. `cmake --install` and the Windows installer
 place the srtla, spdlog, libsrt and (Windows) wepoll license texts in the
 plugin's data directory under `licenses/`.
-
-x
