@@ -2,4 +2,3 @@
 build_*/
 cmake/.CMakeBuildNumber
 release/
-test_ring_buffer

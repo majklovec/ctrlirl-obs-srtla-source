@@ -7,21 +7,6 @@
 #include "srtla-receiver.hpp"
 #include "srtla-websocket.hpp"
 
-/* Forward declarations for ingest pipeline and ring buffer (implemented in C) */
-extern "C" {
-    typedef struct ring_buffer ring_buffer_t;
-    typedef struct ingest_pipeline ingest_pipeline_t;
-    typedef void (*pipeline_video_cb)(void *opaque, const void *frame, uint64_t pts_ns,
-                                      int is_keyframe);
-    typedef void (*pipeline_audio_cb)(void *opaque, const void *frame, uint64_t pts_ns);
-    ingest_pipeline_t *ingest_pipeline_create(int bitrate_kbps, int target_latency_ms);
-    void ingest_pipeline_set_callbacks(ingest_pipeline_t *p, void *opaque,
-                                       pipeline_video_cb video_cb,
-                                       pipeline_audio_cb audio_cb);
-    void ingest_pipeline_destroy(ingest_pipeline_t *p);
-    void *ingest_pipeline_get_ring_buffer(ingest_pipeline_t *p);
-}
-
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -56,12 +41,8 @@ constexpr char setting_port[] = "srtla_port";
 constexpr char setting_passphrase[] = "srt_passphrase";
 constexpr char setting_pbkeylen[] = "srt_pbkeylen";
 constexpr char setting_streamid[] = "srt_streamid";
-constexpr char setting_target_latency_ms[] = "target_latency_ms";
-constexpr char setting_catch_up_speed_pct[] = "catch_up_speed_pct";
 constexpr uint16_t default_port = 5000;
 constexpr int default_pbkeylen = 32;
-constexpr int default_target_latency_ms = 120;
-constexpr double default_catch_up_speed_pct = 5.0;
 constexpr size_t min_passphrase_length = 10;
 constexpr size_t max_passphrase_length = 79;
 constexpr int avio_buffer_size = 32 * 1024;
@@ -259,6 +240,15 @@ int read_srt(void* opaque, uint8_t* buffer, int size) {
     return AVERROR_EOF;
 }
 
+// Audio PTS repair thresholds (fixed; they match libobs internals).
+constexpr int64_t audio_gap_smooth_ns = 70 * 1000 * 1000;
+constexpr int64_t audio_gap_reset_ns = 2000 * 1000 * 1000;
+// Consecutive audio decode errors before the audio decoder is flushed.
+constexpr int audio_error_flush_threshold = 10;
+// Shaping noise amplitude for concealment silence (~-80 dBFS): digital
+// zeros click on the splice back to real audio.
+constexpr double concealment_dither_amplitude = 1.0e-4;
+
 // Demuxes and decodes one SRT connection's MPEG-TS stream into OBS frames.
 // Decoded frames are handed to OBS without conversion whenever OBS supports
 // their pixel/sample format; OBS copies them before output_* returns.
@@ -337,14 +327,31 @@ class MediaDecoder {
         if (!packet || !frame)
             return;
 
+        // Audio-only streams have nothing to gate against; start primed.
+        bool video_primed = !video_;
+        bool audio_primed = false;
+        last_output_ns_ = AV_NOPTS_VALUE;
+        audio_error_count_ = 0;
         int result = 0;
         while (!stopping && (result = av_read_frame(format, packet.get())) >= 0) {
             const int index = packet->stream_index;
-            AVCodecContext* decoder = index == video_index   ? video_.get()
-                                      : index == audio_index ? audio_.get()
-                                                             : nullptr;
-            if (decoder)
-                decode_packet(decoder, packet.get(), frame.get(), format->streams[index]->time_base);
+            if (index == video_index) {
+                // Keyframe gating (§10.6): drop non-key video before priming.
+                const bool is_key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+                if (is_key)
+                    video_primed = true;
+                if (video_primed)
+                    decode_packet(video_.get(), packet.get(), frame.get(), format->streams[index]->time_base);
+            } else if (index == audio_index) {
+                // Hold audio until a video keyframe lands.
+                if (video_primed) {
+                    if (!audio_primed) {
+                        audio_primed = true;
+                        origin_set_ = false;
+                    }
+                    decode_packet(audio_.get(), packet.get(), frame.get(), format->streams[index]->time_base);
+                }
+            }
             av_packet_unref(packet.get());
         }
         if (!stopping && result < 0 && result != AVERROR_EOF)
@@ -352,23 +359,158 @@ class MediaDecoder {
     }
 
     void decode_packet(AVCodecContext* decoder, const AVPacket* packet, AVFrame* frame, AVRational time_base) {
+        const bool is_audio = (decoder == audio_.get());
         int result = avcodec_send_packet(decoder, packet);
         while (result >= 0) {
             result = avcodec_receive_frame(decoder, frame);
             if (result < 0)
                 break;
-            const uint64_t timestamp = obs_timestamp(frame->best_effort_timestamp, time_base);
-            if (decoder == video_.get())
-                output_video(frame, timestamp);
-            else
-                output_audio(frame, timestamp);
+            if (is_audio) {
+                audio_error_count_ = 0;
+                output_audio_with_repair(frame, time_base);
+            } else {
+                output_video(frame, obs_timestamp(frame->best_effort_timestamp, time_base));
+            }
             av_frame_unref(frame);
         }
-        // Lossy links produce corrupt packets; one report per stream is enough.
-        if (result != AVERROR(EAGAIN) && result != AVERROR_EOF && !decode_error_logged_) {
+        if (result == AVERROR(EAGAIN) || result == AVERROR_EOF)
+            return;
+        // Lossy links produce corrupt packets. Audio recovers by flushing
+        // after repeated errors; the video decoder is never flushed (§10.5,
+        // R11) because flushing blanks a whole GOP until the next keyframe.
+        if (is_audio && ++audio_error_count_ >= audio_error_flush_threshold) {
+            plugin_log(LOG_WARNING, "audio: %d consecutive decode errors, flushing decoder", audio_error_count_);
+            audio_error_count_ = 0;
+            avcodec_flush_buffers(decoder);
+            audio_reset_timing();
+        } else if (!decode_error_logged_) {
             decode_error_logged_ = true;
             log_av_error("decoding failed", result);
         }
+    }
+
+    // Re-anchors the media-to-OBS timestamp mapping at the next frame.
+    void audio_reset_timing() {
+        origin_set_ = false;
+        last_output_ns_ = AV_NOPTS_VALUE;
+    }
+
+    // Audio PTS repair (§10.4): smooth small gaps, conceal medium ones,
+    // hard-reset on large discontinuities. Timestamps are tracked on the
+    // output timeline (post-anchor), so silence splices in without a jump
+    // that would make OBS crossfade-splice audible crackle (§10.3).
+    void output_audio_with_repair(const AVFrame* frame, AVRational time_base) {
+        const int64_t pts = frame->best_effort_timestamp;
+        if (pts == AV_NOPTS_VALUE || !origin_set_) {
+            last_output_ns_ = AV_NOPTS_VALUE;
+            output_audio(frame, obs_timestamp(pts, time_base));
+            return;
+        }
+        int64_t output_ns = static_cast<int64_t>(obs_timestamp(pts, time_base));
+        const int64_t gap_ns = last_output_ns_ != AV_NOPTS_VALUE ? output_ns - last_output_ns_ : 0;
+        if (gap_ns > audio_gap_reset_ns) {
+            // Full timing reset (§10.4 tier 3): flush the audio decoder and
+            // re-anchor; the next frames prime the timeline from scratch.
+            plugin_log(LOG_WARNING, "audio: %.1f s discontinuity, resetting timing anchor", gap_ns / 1e9);
+            avcodec_flush_buffers(audio_.get());
+            audio_reset_timing();
+            output_ns = static_cast<int64_t>(obs_timestamp(pts, time_base));
+        } else if (gap_ns > audio_gap_smooth_ns) {
+            // Medium gap: keep the timeline continuous with concealment
+            // silence filling up to just before this frame (§10.9).
+            const int silence_samples = static_cast<int>(
+                (static_cast<int64_t>(audio_.get()->sample_rate) * gap_ns) / 1000000000LL);
+            if (silence_samples > 0)
+                emit_concealment_silence(last_output_ns_, silence_samples);
+        }
+        // Gaps <= 70 ms need no action: OBS follows the real timestamps.
+        last_output_ns_ = output_ns + frame_duration_ns(frame);
+        output_audio(frame, static_cast<uint64_t>(output_ns));
+    }
+
+    int64_t frame_duration_ns(const AVFrame* frame) const {
+        if (frame->nb_samples > 0 && frame->sample_rate > 0)
+            return static_cast<int64_t>(frame->nb_samples) * 1000000000LL / frame->sample_rate;
+        return 0;
+    }
+
+    // Fills concealment silence matching the audio decoder's configuration (§10.9).
+    // Emits silence starting at `start_ns` on the output timeline.
+    void emit_concealment_silence(int64_t start_ns, int nsamples) {
+        if (nsamples <= 0 || !audio_.get() || audio_.get()->sample_rate <= 0)
+            return;
+
+        AVFrame* silence = av_frame_alloc();
+        if (!silence)
+            return;
+        silence->format = audio_.get()->sample_fmt;
+        silence->sample_rate = audio_.get()->sample_rate;
+        silence->nb_samples = nsamples;
+        av_channel_layout_copy(&silence->ch_layout, &audio_.get()->ch_layout);
+        if (av_frame_get_buffer(silence, 0) < 0) {
+            av_frame_free(&silence);
+            return;
+        }
+        // Shaped silence: low-level dither, not digital zeros.
+        const int planes = av_sample_fmt_is_planar(static_cast<AVSampleFormat>(silence->format))
+                               ? silence->ch_layout.nb_channels
+                               : 1;
+        static thread_local uint32_t prng = 0x12345678u;
+        for (int plane = 0; plane < planes; ++plane) {
+            uint8_t* data = silence->data[plane];
+            if (!data)
+                continue;
+            switch (silence->format) {
+                case AV_SAMPLE_FMT_U8:
+                case AV_SAMPLE_FMT_U8P: {
+                    auto* samples = reinterpret_cast<uint8_t*>(data);
+                    for (int i = 0; i < nsamples; ++i) {
+                        prng = prng * 1103515245u + 12345u;
+                        samples[i] = 128; /* midlevel; inaudible at this amplitude */
+                    }
+                    break;
+                }
+                case AV_SAMPLE_FMT_S16:
+                case AV_SAMPLE_FMT_S16P: {
+                    auto* samples = reinterpret_cast<int16_t*>(data);
+                    for (int i = 0; i < nsamples; ++i) {
+                        prng = prng * 1103515245u + 12345u;
+                        samples[i] = static_cast<int16_t>(
+                            ((prng & 0xffff) / 65536.0f - 0.5f) *
+                            concealment_dither_amplitude * 32768);
+                    }
+                    break;
+                }
+                case AV_SAMPLE_FMT_S32:
+                case AV_SAMPLE_FMT_S32P: {
+                    auto* samples = reinterpret_cast<int32_t*>(data);
+                    for (int i = 0; i < nsamples; ++i) {
+                        prng = prng * 1103515245u + 12345u;
+                        samples[i] = static_cast<int32_t>(
+                            ((prng & 0xffff) / 65536.0f - 0.5f) *
+                            static_cast<double>(concealment_dither_amplitude) * 2147483647.0);
+                    }
+                    break;
+                }
+                case AV_SAMPLE_FMT_FLT:
+                case AV_SAMPLE_FMT_FLTP: {
+                    auto* samples = reinterpret_cast<float*>(data);
+                    for (int i = 0; i < nsamples; ++i) {
+                        prng = prng * 1103515245u + 12345u;
+                        samples[i] = ((prng & 0xffff) / 65536.0f - 0.5f) *
+                                     static_cast<float>(concealment_dither_amplitude);
+                    }
+                    break;
+                }
+                default:
+                    memset(data, 0, silence->linesize[plane] * static_cast<size_t>(nsamples));
+                    break;
+            }
+        }
+        // The silence takes the timestamp slot the real frame vacated: it is
+        // emitted first, then the real frame follows at its own timestamp.
+        output_audio(silence, start_ns > 0 ? static_cast<uint64_t>(start_ns) : 0);
+        av_frame_free(&silence);
     }
 
     // Maps media time onto the OBS clock. Audio and video share one origin so
@@ -519,133 +661,10 @@ class MediaDecoder {
     int64_t clock_origin_ns_ = 0;
     bool decode_error_logged_ = false;
     bool downmix_logged_ = false;
+    // End of the last real/concealment audio frame on the output timeline.
+    int64_t last_output_ns_ = AV_NOPTS_VALUE;
+    int audio_error_count_ = 0;
 };
-
-// Bridges the ingest pipeline's C callbacks to OBS frame output. Reuses the
-// same format/colorspace/conversion logic as MediaDecoder.
-struct FrameOutput {
-    obs_source_t* source;
-    SwsContext* scaler = nullptr;
-    AVFrame* converted = nullptr;
-    SwrContext* resampler = nullptr;
-    AVFrame* downmixed = nullptr;
-    obs_source_frame frame{};
-    video_colorspace color_space = VIDEO_CS_DEFAULT;
-    video_range_type color_range = VIDEO_RANGE_DEFAULT;
-    bool color_valid = false;
-    bool downmix_logged = false;
-    
-    explicit FrameOutput(obs_source_t* src) : source(src) {}
-    
-    ~FrameOutput() {
-        if (scaler) sws_freeContext(scaler);
-        if (converted) av_frame_free(&converted);
-        if (resampler) swr_free(&resampler);
-        if (downmixed) av_frame_free(&downmixed);
-    }
-    
-    const AVFrame* convert_to_i420(const AVFrame* decoded) {
-        scaler = sws_getCachedContext(scaler, decoded->width, decoded->height,
-                                      static_cast<AVPixelFormat>(decoded->format), decoded->width,
-                                      decoded->height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!scaler) return nullptr;
-        if (!converted || converted->width != decoded->width || converted->height != decoded->height) {
-            converted = av_frame_alloc();
-            if (!converted) return nullptr;
-            converted->format = AV_PIX_FMT_YUV420P;
-            converted->width = decoded->width;
-            converted->height = decoded->height;
-            if (av_frame_get_buffer(converted, 0) < 0) {
-                av_frame_free(&converted);
-                return nullptr;
-            }
-        }
-        if (sws_scale(scaler, decoded->data, decoded->linesize, 0, decoded->height, converted->data, converted->linesize) <= 0)
-            return nullptr;
-        return converted;
-    }
-    
-    void output_video(const AVFrame* decoded, uint64_t timestamp) {
-        video_format format = obs_video_format(decoded->format);
-        const AVFrame* image = decoded;
-        if (format == VIDEO_FORMAT_NONE) {
-            format = VIDEO_FORMAT_I420;
-            image = convert_to_i420(decoded);
-            if (!image) return;
-        }
-        const video_colorspace space = obs_colorspace(decoded);
-        const video_range_type range = decoded->color_range == AVCOL_RANGE_JPEG ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
-        if (format != frame.format || space != color_space || range != color_range) {
-            frame.format = format;
-            color_space = space;
-            color_range = range;
-            color_valid = video_format_get_parameters_for_format(space, range, format, frame.color_matrix, frame.color_range_min, frame.color_range_max);
-        }
-        if (!color_valid) return;
-        frame.width = static_cast<uint32_t>(image->width);
-        frame.height = static_cast<uint32_t>(image->height);
-        frame.timestamp = timestamp;
-        frame.full_range = range == VIDEO_RANGE_FULL;
-        frame.trc = obs_trc(decoded->color_trc);
-        for (size_t plane = 0; plane < MAX_AV_PLANES; ++plane) {
-            frame.data[plane] = image->data[plane];
-            frame.linesize[plane] = static_cast<uint32_t>(image->linesize[plane]);
-        }
-        obs_source_output_video(source, &frame);
-    }
-    
-    const AVFrame* downmix_to_stereo(const AVFrame* decoded) {
-        if (!resampler) resampler = swr_alloc();
-        if (!downmixed) downmixed = av_frame_alloc();
-        if (!resampler || !downmixed) return nullptr;
-        if (!downmix_logged) {
-            downmix_logged = true;
-            plugin_log(LOG_INFO, "audio downmixed to stereo");
-        }
-        int result = AVERROR_INPUT_CHANGED;
-        for (int attempt = 0; attempt < 2 && result == AVERROR_INPUT_CHANGED; ++attempt) {
-            if (attempt > 0) swr_close(resampler);
-            av_frame_unref(downmixed);
-            downmixed->format = AV_SAMPLE_FMT_FLTP;
-            downmixed->sample_rate = decoded->sample_rate;
-            av_channel_layout_default(&downmixed->ch_layout, 2);
-            result = swr_convert_frame(resampler, downmixed, decoded);
-        }
-        return result < 0 ? nullptr : downmixed;
-    }
-    
-    void output_audio(const AVFrame* decoded, uint64_t timestamp) {
-        const AVFrame* samples = decoded;
-        obs_source_audio audio{};
-        audio.format = obs_audio_format(decoded->format);
-        audio.speakers = obs_speakers(decoded->ch_layout);
-        if (audio.format == AUDIO_FORMAT_UNKNOWN || audio.speakers == SPEAKERS_UNKNOWN) {
-            samples = downmix_to_stereo(decoded);
-            if (!samples) return;
-            audio.format = AUDIO_FORMAT_FLOAT_PLANAR;
-            audio.speakers = SPEAKERS_STEREO;
-        }
-        audio.samples_per_sec = static_cast<uint32_t>(samples->sample_rate);
-        audio.frames = static_cast<uint32_t>(samples->nb_samples);
-        audio.timestamp = timestamp;
-        const int planes = av_sample_fmt_is_planar(static_cast<AVSampleFormat>(samples->format)) ? samples->ch_layout.nb_channels : 1;
-        for (int plane = 0; plane < planes; ++plane)
-            audio.data[plane] = samples->extended_data[plane];
-        obs_source_output_audio(source, &audio);
-    }
-};
-
-/* C callbacks for ingest pipeline */
-static void pipeline_video_callback(void* opaque, const void* frame, uint64_t pts_ns, int is_keyframe) {
-    (void)is_keyframe;
-    auto* out = static_cast<FrameOutput*>(opaque);
-    out->output_video(static_cast<const AVFrame*>(frame), pts_ns);
-}
-
-static void pipeline_audio_callback(void* opaque, const void* frame, uint64_t pts_ns) {
-    auto* out = static_cast<FrameOutput*>(opaque);
-    out->output_audio(static_cast<const AVFrame*>(frame), pts_ns);
-}
 
 // Settings that require restarting the receiver when they change. The
 // passphrase and stream ID apply to every SRT connection the sender makes.
@@ -654,13 +673,9 @@ struct ReceiverConfig {
     std::string passphrase;
     int pbkeylen = default_pbkeylen;
     std::string streamid;
-    int target_latency_ms = default_target_latency_ms;
-    double catch_up_speed_pct = default_catch_up_speed_pct;
 
     bool operator==(const ReceiverConfig& other) const {
-        return port == other.port && passphrase == other.passphrase && pbkeylen == other.pbkeylen &&
-               streamid == other.streamid && target_latency_ms == other.target_latency_ms &&
-               catch_up_speed_pct == other.catch_up_speed_pct;
+        return port == other.port && passphrase == other.passphrase && pbkeylen == other.pbkeylen && streamid == other.streamid;
     }
 };
 
@@ -674,17 +689,6 @@ ReceiverConfig read_config(obs_data_t* settings) {
         config.pbkeylen = static_cast<int>(pbkeylen);
     config.passphrase = obs_data_get_string(settings, setting_passphrase);
     config.streamid = obs_data_get_string(settings, setting_streamid);
-    
-    const long long latency = obs_data_get_int(settings, setting_target_latency_ms);
-    if (latency >= 20 && latency <= 8000)
-        config.target_latency_ms = static_cast<int>(latency);
-    
-    config.catch_up_speed_pct = obs_data_get_double(settings, setting_catch_up_speed_pct);
-    if (config.catch_up_speed_pct < 0.0)
-        config.catch_up_speed_pct = 0.0;
-    if (config.catch_up_speed_pct > 20.0)
-        config.catch_up_speed_pct = 20.0;
-    
     return config;
 }
 
@@ -867,32 +871,15 @@ class SrtlaSource {
             return;
         }
 
-        const int bitrate_kbps = 8000; // default until auto-detected from stream
-        const int target_latency_ms = config_.target_latency_ms;
-
-        ingest_pipeline_t *pipeline = ingest_pipeline_create(bitrate_kbps, target_latency_ms);
-        if (!pipeline) {
-            plugin_log(LOG_ERROR, "could not create ingest pipeline");
+        uint16_t srt_port = 0;
+        const SRTSOCKET listener = open_local_listener(config_, srt_port);
+        if (listener == SRT_INVALID_SOCK)
             return;
-        }
-        
-        plugin_log(LOG_INFO, "ingest pipeline started: target buffer %d ms, catch-up speed %.1f%%",
-                   target_latency_ms, config_.catch_up_speed_pct);
+        listener_ = listener;
 
-        /* Register decoded-frame callbacks so OBS receives video and audio. */
-        FrameOutput output(source_);
-        ingest_pipeline_set_callbacks(pipeline, &output,
-                                      pipeline_video_callback,
-                                      pipeline_audio_callback);
-
-        ring_buffer_t *rb = static_cast<ring_buffer_t *>(ingest_pipeline_get_ring_buffer(pipeline));
         srtla_embed::EmbeddedSrtlaReceiver receiver;
-        if (!receiver.start(config_.port, 0, rb)) {
-            plugin_log(LOG_ERROR, "could not start SRTLA receiver");
-            ingest_pipeline_destroy(pipeline);
+        if (!receiver.start(config_.port, srt_port))
             return;
-        }
-
         if (config_.passphrase.empty())
             plugin_log(LOG_INFO, "SRT encryption disabled, stream ID check %s", config_.streamid.empty() ? "disabled" : "enabled");
         else
@@ -902,13 +889,28 @@ class SrtlaSource {
                        config_.streamid.empty() ? "disabled" : "enabled");
         plugin_log(LOG_INFO, "listening for SRTLA on UDP port %u", config_.port);
 
-        // The ingest pipeline's demux thread handles everything now.
-        // Wait for receiver to stop (which means either error or user stop).
         while (!stopping_ && receiver.running()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const SRTSOCKET stream = srt_accept(listener, nullptr, nullptr);
+            if (stream == SRT_INVALID_SOCK) {
+                const int error = srt_getlasterror(nullptr);
+                if (!stopping_ && error != SRT_ETIMEOUT && error != SRT_EASYNCRCV)
+                    plugin_log(LOG_WARNING, "SRT accept failed: %s", srt_getlasterror_str());
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(stream_mutex_);
+                stream_ = stream;
+            }
+            if (srt_setsockflag(stream, SRTO_RCVTIMEO, &srt_timeout_ms, sizeof(srt_timeout_ms)) == SRT_ERROR) {
+                close_stream();
+                continue;
+            }
+            plugin_log(LOG_INFO, "SRT stream connected (%s)", encryption_state(stream).c_str());
+            MediaDecoder(source_).run(stream, stopping_);
+            close_stream();
+            if (!stopping_)
+                plugin_log(LOG_INFO, "SRT stream ended");
         }
-
-        ingest_pipeline_destroy(pipeline);
         if (!stopping_)
             plugin_log(LOG_ERROR, "SRTLA receiver stopped unexpectedly");
     }
@@ -959,15 +961,6 @@ obs_properties_t* source_properties(void*) {
 
     obs_property_t* streamid = obs_properties_add_text(properties, setting_streamid, obs_module_text("StreamId"), OBS_TEXT_PASSWORD);
     obs_property_set_long_description(streamid, obs_module_text("StreamId.Description"));
-    
-    obs_property_t* target_latency = obs_properties_add_int(properties, setting_target_latency_ms, 
-                                                            obs_module_text("TargetBuffer"), 20, 8000, 10);
-    obs_property_set_long_description(target_latency, obs_module_text("TargetBuffer.Description"));
-    
-    obs_property_t* catch_up = obs_properties_add_float(properties, setting_catch_up_speed_pct,
-                                                        obs_module_text("CatchUpSpeed"), 0.0, 20.0, 0.5);
-    obs_property_set_long_description(catch_up, obs_module_text("CatchUpSpeed.Description"));
-    
     return properties;
 }
 
@@ -976,8 +969,6 @@ void source_defaults(obs_data_t* settings) {
     obs_data_set_default_string(settings, setting_passphrase, "");
     obs_data_set_default_int(settings, setting_pbkeylen, default_pbkeylen);
     obs_data_set_default_string(settings, setting_streamid, "");
-    obs_data_set_default_int(settings, setting_target_latency_ms, default_target_latency_ms);
-    obs_data_set_default_double(settings, setting_catch_up_speed_pct, default_catch_up_speed_pct);
 }
 
 // Designated initializers are C++20; MSVC rejects them in C++17 mode.

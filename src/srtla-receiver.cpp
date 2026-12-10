@@ -132,7 +132,6 @@ struct EmbeddedSrtlaReceiver::Impl {
 	int wake_fd = -1;
 	bool sockets_initialized = false;
 	sockaddr_storage srt_addr{};
-	ring_buffer_t *output_buffer = nullptr;
 	std::atomic<bool> stopping{false};
 	std::atomic<bool> running{false};
 	std::thread thread;
@@ -168,7 +167,7 @@ struct EmbeddedSrtlaReceiver::Impl {
 		srtla::quality::MetricsCollector metrics_collector;
 		srtla::utils::AuthRateLimiter rate_limiter;
 		srtla::protocol::SRTHandler srt_handler(srtla_sock, srt_addr, epoll_fd, registry,
-							rate_limiter, output_buffer);
+							rate_limiter);
 		srtla::protocol::SRTLAHandler srtla_handler(srtla_sock, registry, srt_handler,
 							    metrics_collector, rate_limiter);
 		srtla::quality::QualityEvaluator quality_evaluator;
@@ -241,7 +240,7 @@ EmbeddedSrtlaReceiver::~EmbeddedSrtlaReceiver()
 	stop();
 }
 
-bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port, ring_buffer_t *output_buffer)
+bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port)
 {
 	Impl &impl = *impl_;
 	if (impl.thread.joinable())
@@ -249,7 +248,6 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port, ring_b
 
 	install_log_sink();
 	impl.stopping.store(false);
-	impl.output_buffer = output_buffer;
 
 	if (srtla_sockets_init() != 0) {
 		blog(LOG_ERROR, "[obs-srtla-source] could not initialize sockets");
@@ -257,17 +255,13 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port, ring_b
 	}
 	impl.sockets_initialized = true;
 
-	/* In buffered mode the loopback SRT destination is not used; skip
-	 * resolving it so no address is carried into the handlers. */
-	if (!output_buffer) {
-		const std::string srt_port_text = std::to_string(srt_port);
-		if (srtla::utils::NetworkUtils::resolve_srt_address("127.0.0.1", srt_port_text.c_str(),
-								    &impl.srt_addr, RECV_BUF_SIZE,
-								    SEND_BUF_SIZE) < 0) {
-			blog(LOG_ERROR, "[obs-srtla-source] could not resolve local SRT listener");
-			impl.close_all();
-			return false;
-		}
+	const std::string srt_port_text = std::to_string(srt_port);
+	if (srtla::utils::NetworkUtils::resolve_srt_address("127.0.0.1", srt_port_text.c_str(),
+							    &impl.srt_addr, RECV_BUF_SIZE,
+							    SEND_BUF_SIZE) < 0) {
+		blog(LOG_ERROR, "[obs-srtla-source] could not resolve local SRT listener");
+		impl.close_all();
+		return false;
 	}
 
 	impl.epoll_fd = srtla_epoll_create();

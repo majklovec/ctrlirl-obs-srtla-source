@@ -3,16 +3,11 @@
 #include <cstdint>
 #include <memory>
 
-extern "C" {
-#include "ring_buffer.h"
-}
-
 namespace srtla_embed {
 
 // In-process SRTLA receiver built from the vendored irlserver/srtla sources.
 // It accepts bonded SRTLA links on a UDP port and forwards the reassembled SRT
-// payload either to an output ring buffer (preferred: no internal SRT socket)
-// or, for backward compatibility, to an SRT listener on the given port.
+// traffic to an SRT listener in the same process.
 class EmbeddedSrtlaReceiver {
    public:
     EmbeddedSrtlaReceiver();
@@ -21,9 +16,7 @@ class EmbeddedSrtlaReceiver {
     EmbeddedSrtlaReceiver(const EmbeddedSrtlaReceiver&) = delete;
     EmbeddedSrtlaReceiver& operator=(const EmbeddedSrtlaReceiver&) = delete;
 
-    // Start with output routed into `output_buffer`. `srt_port` is ignored
-    // when `output_buffer` is non-NULL.
-    bool start(uint16_t srtla_port, uint16_t srt_port, ring_buffer_t *output_buffer = nullptr);
+    bool start(uint16_t srtla_port, uint16_t srt_port);
     void stop();
     bool running() const;
 
