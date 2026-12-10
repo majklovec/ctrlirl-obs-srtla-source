@@ -1,4 +1,20 @@
+#!/usr/bin/env bash
+# Installs the built plugin into OBS's plugin directory. Run from anywhere;
+# all paths are resolved relative to the repository root.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLUGIN_DIR="$HOME/.config/obs-studio/plugins/obs-srtla-source"
-install -Dm755 build_x86_64/obs-srtla-source.so "$PLUGIN_DIR/bin/64bit/obs-srtla-source.so"
-install -Dm644 data/locale/en-US.ini "$PLUGIN_DIR/data/locale/en-US.ini"
-install -Dm644 data/locale/cs-CZ.ini "$PLUGIN_DIR/data/locale/cs-CZ.ini"
+
+SO="$REPO_ROOT/build_x86_64/obs-srtla-source.so"
+if [ ! -f "$SO" ]; then
+    echo "error: $SO not found; build the plugin first" >&2
+    exit 1
+fi
+
+install -Dm755 "$SO" "$PLUGIN_DIR/bin/64bit/obs-srtla-source.so"
+for locale in "$REPO_ROOT"/data/locale/*.ini; do
+    install -Dm644 "$locale" "$PLUGIN_DIR/data/locale/$(basename "$locale")"
+done
+
+echo "Installed $SO -> $PLUGIN_DIR"
