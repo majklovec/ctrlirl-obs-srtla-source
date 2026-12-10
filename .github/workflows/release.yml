@@ -218,8 +218,13 @@ jobs:
                     --version "$PLUGIN_VERSION" \
                     --install-location /Library/Application\ Support/obs-studio \
                     build/pkg/plugin.pkg
+                  # productbuild needs a distribution file; synthesize a plain
+                  # one (non-customizable, no choices) for the staged package.
                   productbuild \
-                    --package-path build/pkg build/pkg/plugin.pkg \
+                    --synthesize --package build/pkg/plugin.pkg build/pkg/Distribution
+                  productbuild \
+                    --distribution build/pkg/Distribution \
+                    --package-path build/pkg \
                     "$archive"
                   # The package payload must hold only the staged bundle with
                   # its locale files and license notices.
