@@ -230,16 +230,22 @@ jobs:
                     "$archive"
                   # The package payload must hold only the staged bundle with
                   # its locale files and license notices.
-                  # --expand-full decompresses the payload, so the BOM is
-                  # readable; a file under it lists the installed files.
-                  expanded="$(mktemp -d)/expanded"
-                  pkgutil --expand-full "$archive" "$expanded"
-                  bom="$(find "$expanded" -type f -name 'PackageInfo' -print -quit)"
-                  [[ -n "$bom" ]] || {
-                    echo "The product archive has no payload BOM" >&2
-                    find "$expanded" >&2
-                    exit 1; }
-                  contents="$(pkgutil --payload-files "$bom")"
+                  # List the installed files: expand the product archive and
+                  # read each embedded Payload (a cpio archive, usually xz'd).
+                  work="$(mktemp -d)"
+                  pkgutil --expand "$archive" "$work/products"
+                  contents=""
+                  while IFS= read -r -d '' payload; do
+                    files="$(xzcat "$payload" | cpio -it 2>/dev/null ||
+                        gzip -cd "$payload" | cpio -it 2>/dev/null ||
+                        cat "$payload" | cpio -it)" || {
+                        echo "Could not read the payload $payload" >&2
+                        rm -rf "$work"
+                        exit 1; }
+                    contents+="$files"$'\n'
+                  done < <(find "$work/products" -type f -name 'Payload' -print0)
+                  rm -rf "$work"
+                  [[ -n "$contents" ]] || { echo "The product archive has no payload" >&2; exit 1; }
                   grep -Fq 'Application Support/obs-studio/staging/obs-srtla-source.plugin/Contents/MacOS/obs-srtla-source' <<< "$contents" || {
                     echo "The staged plugin binary is missing from the payload:" >&2
                     sed -n '1,60p' <<< "$contents" >&2
