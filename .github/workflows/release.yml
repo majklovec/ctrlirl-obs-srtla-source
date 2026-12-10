@@ -1,10 +1,11 @@
 name: Release
 
-# Every push to main is built. A release is made only when a commit message
-# carries #patch, #minor or #major (github-tag-action, DEFAULT_BUMP none):
-# the action creates the vX.Y.Z tag, the plugin is built for every platform
-# with that version, and the packages are published as a GitHub release.
-# Pull requests are built (and tested) without tagging or releasing.
+# Every push to main is built and released. The next semantic version
+# (X.Y.Z) is computed from the conventional-commit messages since the last
+# release tag by semantic-release in dry-run mode (see .releaserc.json):
+# nothing is tagged there. The build matrix packages the plugin under that
+# version and the release job publishes the vX.Y.Z tag with the packages.
+# Pull requests are built (and tested) without versioning or releasing.
 
 on:
     push:
@@ -26,21 +27,33 @@ jobs:
         if: github.event_name != 'pull_request'
         runs-on: ubuntu-latest
         outputs:
-            # With DEFAULT_BUMP none the action still reports the previous tag as
-            # new_tag; only expose it when a bump actually created a new tag.
-            new_tag: ${{ steps.tag.outputs.part != 'none' && steps.tag.outputs.new_tag || '' }}
+            new_tag: ${{ steps.version.outputs.new_tag }}
         steps:
             - uses: actions/checkout@v7
               with:
                   fetch-depth: 0
 
-            - id: tag
-              uses: anothrNick/github-tag-action@1.71.0
+            - id: version
+              name: Compute next version
               env:
-                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-                  WITH_V: true
-                  DEFAULT_BUMP: none
-                  RELEASE_BRANCHES: main
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              run: |
+                  # semantic-release only *computes* the next semantic version
+                  # (commit-analyzer + semver); nothing is tagged or published
+                  # here. The release job creates the tag together with the
+                  # packages after the builds succeed.
+                  npx --yes semantic-release@24 --dry-run --no-ci > sr.log 2>&1 || {
+                      cat sr.log
+                      exit 1
+                  }
+                  grep -v "Loaded plugin" sr.log
+                  VERSION="$(sed -n 's/.*The next release version is \([0-9][0-9.]*\)$/\1/p' sr.log | tail -1)"
+                  if [ -z "$VERSION" ]; then
+                      echo "There are no releasable changes, so no new version."
+                      exit 0
+                  fi
+                  echo "Next version: $VERSION"
+                  echo "new_tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
     build:
         needs: version
@@ -88,7 +101,7 @@ jobs:
         steps:
             - uses: actions/checkout@v7
               with:
-                  ref: ${{ needs.version.outputs.new_tag || github.sha }}
+                  ref: ${{ github.sha }}
 
             # The .deps cache key uses the committed buildspec.json, so it is taken
             # before the release version is written into that file.
@@ -286,10 +299,13 @@ jobs:
                   sha256sum * > SHA256SUMS.txt
                   cat SHA256SUMS.txt
 
+            # The version job only computes the version; creating the release
+            # is what creates the (new) vX.Y.Z tag, pinned to the built commit.
             - name: Create release
               uses: softprops/action-gh-release@v2
               with:
                   tag_name: ${{ needs.version.outputs.new_tag }}
+                  target_commitish: ${{ github.sha }}
                   files: artifacts/*
                   generate_release_notes: true
                   fail_on_unmatched_files: true
