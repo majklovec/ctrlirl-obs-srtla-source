@@ -155,7 +155,7 @@ cmake --build build --config Release --parallel
 ```
 
 The plugin is produced as `obs-srtla-source.plugin`; its locale files are
-embedded in `Contents/Resources/locale`. The release ZIP also includes
+embedded in `Contents/Resources/locale`. The release installer also includes
 third-party notices in `Contents/Resources/licenses`.
 
 ### Install into OBS on Windows
@@ -236,20 +236,20 @@ bun test test/websocket.test.ts
 for Linux x86_64, Linux arm64, Windows x64 and macOS arm64, and runs the
 end-to-end tests on Linux x86_64.
 
-Releases are versioned with
-[github-tag-action](https://github.com/anothrNick/github-tag-action). A push
-to `main` is released only if a commit message in it contains `#patch`,
-`#minor` or `#major`. The action then bumps the latest `vX.Y.Z` tag and
-pushes the new tag. Without a marker, nothing is tagged or released. The
-first release starts from `v0.0.0`, so `#minor` produces `v0.1.0`.
+Releases are versioned with [semantic-release](https://semantic-release.dev)
+from the conventional-commit messages since the last release tag: `fix:`
+commits bump the patch version, `feat:` commits the minor version and a
+`BREAKING CHANGE` the major version. A push to `main` whose commits do not
+carry a releasable message produces no new version.
 
 ```sh
-git commit -m "Add GetSrtStats vendor request #minor"
+git commit -m "feat: add GetSrtStats vendor request"
 ```
 
-The workflow writes the tag's version into `buildspec.json` for the build, so
-the plugin and installer carry that version. It then publishes a GitHub
-release with generated notes and these assets:
+The workflow computes the next version and writes it into `buildspec.json`
+for the build, so the plugin and installer carry that version. It then
+publishes a GitHub release with generated notes — which also creates the
+`vX.Y.Z` tag — and these assets:
 
 - `obs-srtla-source-linux-<arch>-<version>.tar.gz`: per-user plugin layout
   (`obs-srtla-source/bin/64bit/*.so` and `obs-srtla-source/data/`). Extract it
@@ -257,13 +257,13 @@ release with generated notes and these assets:
 - `obs-srtla-source-windows-x64-<version>-installer.exe`: NSIS installer.
 - `obs-srtla-source-windows-x64-<version>.zip`: the same files laid out like
   the OBS Studio folder (`obs-plugins\64bit\`, `data\obs-plugins\`).
-- `obs-srtla-source-macos-arm64-<version>.zip`: the Apple silicon macOS
-  `obs-srtla-source.plugin` bundle, with locales and license notices included.
+- `obs-srtla-source-macos-arm64-<version>-installer.pkg`: Apple silicon
+  installer; it installs the plugin for the user who runs it.
 - `SHA256SUMS.txt`.
 
-The tag is pushed before the builds run, so if a build fails the tag remains
-without a release. Fix the problem, then push another commit with a release
-marker. Alternatively, delete the tag and re-run the workflow.
+The tag is created together with the release after the builds succeed, so a
+failed build leaves no tag behind. Fix the problem and push the fix; the next
+release then versions the combined changes.
 
 ## Install into OBS on Linux
 
@@ -291,13 +291,26 @@ user-local installation, close OBS and remove
 
 ## Install into OBS on macOS
 
-The release package targets Apple silicon (arm64). Extract the bundle into
-the per-user OBS plugin directory:
+The release installer targets Apple silicon (arm64). Double-click the
+downloaded `obs-srtla-source-macos-arm64-<version>-installer.pkg` and follow
+the installer. It installs the plugin into the OBS plugin directory of the
+user who runs the installer and asks for that account's password:
+
+```sh
+# The same, from the command line (installs for the console user):
+sudo installer -pkg "obs-srtla-source-macos-arm64-<version>-installer.pkg" -target /
+```
+
+The package is unsigned, so the first time, right-click the file, choose
+*Open* and confirm the Gatekeeper prompt.
+
+From a local build there is no installer package; copy the bundle into the
+per-user OBS plugin directory yourself:
 
 ```sh
 mkdir -p "$HOME/Library/Application Support/obs-studio/plugins"
-unzip -o "obs-srtla-source-macos-arm64-<version>.zip" \
-  -d "$HOME/Library/Application Support/obs-studio/plugins"
+ditto build/RelWithDebInfo/obs-srtla-source.plugin \
+  "$HOME/Library/Application Support/obs-studio/plugins/obs-srtla-source.plugin"
 ```
 
 Restart OBS after installing or updating. To remove the plugin, close OBS and

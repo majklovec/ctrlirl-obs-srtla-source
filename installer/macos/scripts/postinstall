@@ -1,0 +1,53 @@
+#!/bin/bash
+# OBS SRTLA Source: pkg postinstall script.
+#
+# The .pkg payload stages the plugin bundle under
+# /Library/Application Support/obs-studio/staging, because a root-run
+# installer cannot know which user it should install for. This script copies
+# the bundle into the OBS plugins directory of the user that ran the
+# installer ($3 is that user's home directory; on a fallback to the console
+# user it is resolved from the console session), since OBS on macOS only
+# loads plugin bundles from ~/Library/Application Support/obs-studio/plugins,
+# and deletes the staging copy. The receipt does not track the installed
+# files, so removing the package never deletes a plugin another user relies
+# on.
+set -eu
+
+user_home="${3:-}"
+if [ -z "$user_home" ]; then
+    # No user context (plain `sudo installer`): fall back to the console user.
+    console_user="$(stat -f%Su /dev/console 2>/dev/null || true)"
+    if [ -z "$console_user" ] || [ "$console_user" = "root" ]; then
+        echo "No console user found; run the installer as the intended user." >&2
+        exit 1
+    fi
+    user_home="$(dscl . -read "/Users/$console_user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+fi
+if [ -z "$user_home" ] || [ ! -d "$user_home" ]; then
+    echo "Could not resolve the home directory of the installing user." >&2
+    exit 1
+fi
+
+stage="/Library/Application Support/obs-studio/staging/obs-srtla-source.plugin"
+if [ ! -d "$stage" ]; then
+    echo "The staged plugin bundle is missing from the installer payload." >&2
+    exit 1
+fi
+
+dest="$user_home/Library/Application Support/obs-studio/plugins/obs-srtla-source.plugin"
+mkdir -p "$(dirname "$dest")"
+rm -rf "$dest"
+
+# ditto copies the bundle including its metadata and extended attributes.
+/usr/bin/ditto "$stage" "$dest"
+
+# Remove the staged copy; the receipt does not track staged files, and a
+# leftover staging directory would confuse later installs.
+rm -rf "/Library/Application Support/obs-studio/staging"
+
+# The installed plugin belongs to the installing user.
+uid="$(stat -f%u "$user_home")"
+group="$(id -gn "$uid")"
+chown -R "$uid:$group" "$dest"
+
+exit 0

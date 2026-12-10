@@ -200,14 +200,36 @@ jobs:
                   test -d "$licenses"
                   mkdir -p "$plugin/Contents/Resources/licenses"
                   cp "$licenses/"*.txt "$plugin/Contents/Resources/licenses/"
-                  archive="dist/${{ matrix.artifact }}-$PLUGIN_VERSION.zip"
-                  mkdir -p dist
-                  ditto -c -k --sequesterRsrc --keepParent "$plugin" "$archive"
-                  contents="$(unzip -Z1 "$archive")"
-                  grep -Fq 'obs-srtla-source.plugin/Contents/Resources/locale/en-US.ini' <<< "$contents"
+                  # Per-user installer .pkg: the payload stages the bundle in the
+                  # root volume (installer scripts run as root) and the
+                  # postinstall script moves it into the installing user's OBS
+                  # plugins directory (OBS loads .plugin bundles only from
+                  # ~/Library/Application Support).
+                  archive="dist/${{ matrix.artifact }}-$PLUGIN_VERSION-installer.pkg"
+                  mkdir -p payload/staging
+                  ditto "$plugin" payload/staging/obs-srtla-source.plugin
+                  identifier="$(sed -nE 's/^ *"bundleId": *"([^"]*)".*/\1/p' buildspec.json)"
+                  pkgbuild \
+                    --root payload \
+                    --scripts installer/macos/scripts \
+                    --identifier "$identifier.plugin" \
+                    --version "$PLUGIN_VERSION" \
+                    --install-location /Library/Application\ Support/obs-studio \
+                    build/pkg/plugin.pkg
+                  productbuild \
+                    --package-path build/pkg build/pkg/plugin.pkg \
+                    "$archive"
+                  # The package payload must hold only the staged bundle with
+                  # its locale files and license notices.
+                  expanded="$(mktemp -d)/expanded"
+                  pkgutil --expand "$archive" "$expanded"
+                  contents="$(pkgutil --payload-files "$expanded/$identifier.plugin.pkg")"
+                  grep -Fq 'Application Support/obs-studio/staging/obs-srtla-source.plugin/Contents/MacOS/obs-srtla-source' <<< "$contents"
+                  grep -Fq 'Contents/Resources/locale/en-US.ini' <<< "$contents"
                   for license in srtla spdlog libsrt; do
-                    grep -Fq "obs-srtla-source.plugin/Contents/Resources/licenses/LICENSE-$license.txt" <<< "$contents"
+                    grep -Fq "Contents/Resources/licenses/LICENSE-$license.txt" <<< "$contents"
                   done
+                  bash -n installer/macos/scripts/postinstall
 
             - name: Test (Linux)
               if: matrix.e2e
