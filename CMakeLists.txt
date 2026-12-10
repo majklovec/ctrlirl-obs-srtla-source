@@ -83,35 +83,23 @@ else()
     set(PLUGIN_FFMPEG_TARGETS PkgConfig::FFMPEG)
 endif()
 
-# The SRTLA receiver is compiled into the plugin from pinned upstream sources;
-# no srtla_rec executable is built or started. Set FETCHCONTENT_SOURCE_DIR_SRTLA
-# or FETCHCONTENT_SOURCE_DIR_SPDLOG to use local checkouts (offline builds).
-#
-# Upstream targets Linux only (BSD sockets, epoll, recvmmsg). The patch in
-# cmake/patches routes its socket calls through src/compat/srtla_platform.h so
-# the same sources also build against Winsock + wepoll. It is applied on every
-# platform and is a no-op for Linux behavior.
+# The SRTLA receiver is compiled into the plugin from vendored sources in deps/srtla.
+# These sources were originally fetched via FetchContent but have been vendored
+# for this refactoring to add the output_buffer option (§9 of TODO.md).
+set(SRTLA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/srtla")
+if(NOT EXISTS "${SRTLA_DIR}/src")
+    message(FATAL_ERROR "deps/srtla not found; this refactoring requires vendored srtla sources")
+endif()
+
+# spdlog is still fetched; only srtla is vendored.
 include(FetchContent)
-set(SRTLA_GIT_TAG "b8359bc80ce99ac4fc8f603cfa455cdd0a0a4241" CACHE STRING "irlserver/srtla revision to embed")
-set(SRTLA_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/srtla-portable-sockets.patch")
-FetchContent_Declare(srtla
-    GIT_REPOSITORY https://github.com/irlserver/srtla.git
-    GIT_TAG ${SRTLA_GIT_TAG}
-    GIT_SUBMODULES ""
-    GIT_CONFIG core.autocrlf=false
-    UPDATE_DISCONNECTED TRUE
-    PATCH_COMMAND "${CMAKE_COMMAND}" -DPATCH_FILE=${SRTLA_PATCH} -DSOURCE_DIR=<SOURCE_DIR>
-                  -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/apply-patch.cmake"
-    # Only the sources are needed; skip upstream's CMakeLists (executables).
-    SOURCE_SUBDIR do-not-build
-)
 FetchContent_Declare(spdlog
     GIT_REPOSITORY https://github.com/irlserver/spdlog.git
     GIT_TAG 1.9.2
     GIT_SHALLOW TRUE
     SOURCE_SUBDIR do-not-build
 )
-FetchContent_MakeAvailable(srtla spdlog)
+FetchContent_MakeAvailable(spdlog)
 
 if(OS_WINDOWS)
     # epoll API on top of Windows I/O completion ports (BSD-2-Clause).
@@ -132,28 +120,31 @@ endif()
 # metrics/prometheus.cpp (HTTP scrape server) is replaced by src/srtla-metrics.cpp,
 # which only provides the counters the receiver increments.
 add_library(srtla_embedded STATIC
-    ${srtla_SOURCE_DIR}/src/common.c
-    ${srtla_SOURCE_DIR}/src/connection/connection.cpp
-    ${srtla_SOURCE_DIR}/src/connection/connection_group.cpp
-    ${srtla_SOURCE_DIR}/src/connection/connection_registry.cpp
-    ${srtla_SOURCE_DIR}/src/quality/metrics_collector.cpp
-    ${srtla_SOURCE_DIR}/src/quality/quality_evaluator.cpp
-    ${srtla_SOURCE_DIR}/src/quality/load_balancer.cpp
-    ${srtla_SOURCE_DIR}/src/protocol/srtla_handler.cpp
-    ${srtla_SOURCE_DIR}/src/protocol/srt_handler.cpp
-    ${srtla_SOURCE_DIR}/src/utils/network_utils.cpp
-    ${srtla_SOURCE_DIR}/src/utils/nak_dedup.cpp
-    ${srtla_SOURCE_DIR}/src/utils/auth_rate_limiter.cpp
+    ${SRTLA_DIR}/src/common.c
+    ${SRTLA_DIR}/src/connection/connection.cpp
+    ${SRTLA_DIR}/src/connection/connection_group.cpp
+    ${SRTLA_DIR}/src/connection/connection_registry.cpp
+    ${SRTLA_DIR}/src/quality/metrics_collector.cpp
+    ${SRTLA_DIR}/src/quality/quality_evaluator.cpp
+    ${SRTLA_DIR}/src/quality/load_balancer.cpp
+    ${SRTLA_DIR}/src/protocol/srtla_handler.cpp
+    ${SRTLA_DIR}/src/protocol/srt_handler.cpp
+    ${SRTLA_DIR}/src/utils/network_utils.cpp
+    ${SRTLA_DIR}/src/utils/nak_dedup.cpp
+    ${SRTLA_DIR}/src/utils/auth_rate_limiter.cpp
     src/srtla-metrics.cpp
 )
 target_include_directories(srtla_embedded SYSTEM PUBLIC
-    ${srtla_SOURCE_DIR}/src
+    ${SRTLA_DIR}/src
     ${spdlog_SOURCE_DIR}/include
 )
-target_include_directories(srtla_embedded PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/compat)
+target_include_directories(srtla_embedded PUBLIC 
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/compat
+    ${CMAKE_CURRENT_SOURCE_DIR}/src  # for ring_buffer.h used by deps/srtla
+)
 target_compile_definitions(srtla_embedded
     PUBLIC SPDLOG_HEADER_ONLY
-    PRIVATE VERSION="srtla-${SRTLA_GIT_TAG}"
+    PRIVATE VERSION="srtla-b8359bc-vendored"
 )
 target_compile_features(srtla_embedded PUBLIC cxx_std_17)
 target_compile_options(srtla_embedded PRIVATE
@@ -251,13 +242,16 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     src/srtla-source.cpp
     src/srtla-receiver.cpp
     src/srtla-websocket.cpp
+    src/ring_buffer.c
+    src/audio_controller.c
+    src/ingest_pipeline.c
 )
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
 
 # Third-party license notices travel with the plugin data (see README, License).
 set(PLUGIN_LICENSES
-    srtla "${srtla_SOURCE_DIR}/LICENSE"
+    srtla "${SRTLA_DIR}/LICENSE"
     spdlog "${spdlog_SOURCE_DIR}/LICENSE"
     libsrt "${LIBSRT_LICENSE_FILE}"
 )

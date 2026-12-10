@@ -7,6 +7,15 @@
 #include "srtla-receiver.hpp"
 #include "srtla-websocket.hpp"
 
+/* Forward declarations for ingest pipeline and ring buffer (implemented in C) */
+extern "C" {
+    typedef struct ring_buffer ring_buffer_t;
+    typedef struct ingest_pipeline ingest_pipeline_t;
+    ingest_pipeline_t *ingest_pipeline_create(int bitrate_kbps, int target_latency_ms);
+    void ingest_pipeline_destroy(ingest_pipeline_t *p);
+    void *ingest_pipeline_get_ring_buffer(ingest_pipeline_t *p);
+}
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -41,8 +50,12 @@ constexpr char setting_port[] = "srtla_port";
 constexpr char setting_passphrase[] = "srt_passphrase";
 constexpr char setting_pbkeylen[] = "srt_pbkeylen";
 constexpr char setting_streamid[] = "srt_streamid";
+constexpr char setting_target_latency_ms[] = "target_latency_ms";
+constexpr char setting_catch_up_speed_pct[] = "catch_up_speed_pct";
 constexpr uint16_t default_port = 5000;
 constexpr int default_pbkeylen = 32;
+constexpr int default_target_latency_ms = 120;
+constexpr double default_catch_up_speed_pct = 5.0;
 constexpr size_t min_passphrase_length = 10;
 constexpr size_t max_passphrase_length = 79;
 constexpr int avio_buffer_size = 32 * 1024;
@@ -509,9 +522,13 @@ struct ReceiverConfig {
     std::string passphrase;
     int pbkeylen = default_pbkeylen;
     std::string streamid;
+    int target_latency_ms = default_target_latency_ms;
+    double catch_up_speed_pct = default_catch_up_speed_pct;
 
     bool operator==(const ReceiverConfig& other) const {
-        return port == other.port && passphrase == other.passphrase && pbkeylen == other.pbkeylen && streamid == other.streamid;
+        return port == other.port && passphrase == other.passphrase && pbkeylen == other.pbkeylen &&
+               streamid == other.streamid && target_latency_ms == other.target_latency_ms &&
+               catch_up_speed_pct == other.catch_up_speed_pct;
     }
 };
 
@@ -525,6 +542,17 @@ ReceiverConfig read_config(obs_data_t* settings) {
         config.pbkeylen = static_cast<int>(pbkeylen);
     config.passphrase = obs_data_get_string(settings, setting_passphrase);
     config.streamid = obs_data_get_string(settings, setting_streamid);
+    
+    const long long latency = obs_data_get_int(settings, setting_target_latency_ms);
+    if (latency >= 20 && latency <= 8000)
+        config.target_latency_ms = static_cast<int>(latency);
+    
+    config.catch_up_speed_pct = obs_data_get_double(settings, setting_catch_up_speed_pct);
+    if (config.catch_up_speed_pct < 0.0)
+        config.catch_up_speed_pct = 0.0;
+    if (config.catch_up_speed_pct > 20.0)
+        config.catch_up_speed_pct = 20.0;
+    
     return config;
 }
 
@@ -707,15 +735,26 @@ class SrtlaSource {
             return;
         }
 
-        uint16_t srt_port = 0;
-        const SRTSOCKET listener = open_local_listener(config_, srt_port);
-        if (listener == SRT_INVALID_SOCK)
-            return;
-        listener_ = listener;
+        const int bitrate_kbps = 8000; // default until auto-detected from stream
+        const int target_latency_ms = config_.target_latency_ms;
 
-        srtla_embed::EmbeddedSrtlaReceiver receiver;
-        if (!receiver.start(config_.port, srt_port))
+        ingest_pipeline_t *pipeline = ingest_pipeline_create(bitrate_kbps, target_latency_ms);
+        if (!pipeline) {
+            plugin_log(LOG_ERROR, "could not create ingest pipeline");
             return;
+        }
+        
+        plugin_log(LOG_INFO, "ingest pipeline started: target buffer %d ms, catch-up speed %.1f%%",
+                   target_latency_ms, config_.catch_up_speed_pct);
+
+        ring_buffer_t *rb = static_cast<ring_buffer_t *>(ingest_pipeline_get_ring_buffer(pipeline));
+        srtla_embed::EmbeddedSrtlaReceiver receiver;
+        if (!receiver.start(config_.port, 0, rb)) {
+            plugin_log(LOG_ERROR, "could not start SRTLA receiver");
+            ingest_pipeline_destroy(pipeline);
+            return;
+        }
+
         if (config_.passphrase.empty())
             plugin_log(LOG_INFO, "SRT encryption disabled, stream ID check %s", config_.streamid.empty() ? "disabled" : "enabled");
         else
@@ -725,28 +764,13 @@ class SrtlaSource {
                        config_.streamid.empty() ? "disabled" : "enabled");
         plugin_log(LOG_INFO, "listening for SRTLA on UDP port %u", config_.port);
 
+        // The ingest pipeline's demux thread handles everything now.
+        // Wait for receiver to stop (which means either error or user stop).
         while (!stopping_ && receiver.running()) {
-            const SRTSOCKET stream = srt_accept(listener, nullptr, nullptr);
-            if (stream == SRT_INVALID_SOCK) {
-                const int error = srt_getlasterror(nullptr);
-                if (!stopping_ && error != SRT_ETIMEOUT && error != SRT_EASYNCRCV)
-                    plugin_log(LOG_WARNING, "SRT accept failed: %s", srt_getlasterror_str());
-                continue;
-            }
-            {
-                std::lock_guard<std::mutex> lock(stream_mutex_);
-                stream_ = stream;
-            }
-            if (srt_setsockflag(stream, SRTO_RCVTIMEO, &srt_timeout_ms, sizeof(srt_timeout_ms)) == SRT_ERROR) {
-                close_stream();
-                continue;
-            }
-            plugin_log(LOG_INFO, "SRT stream connected (%s)", encryption_state(stream).c_str());
-            MediaDecoder(source_).run(stream, stopping_);
-            close_stream();
-            if (!stopping_)
-                plugin_log(LOG_INFO, "SRT stream ended");
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+
+        ingest_pipeline_destroy(pipeline);
         if (!stopping_)
             plugin_log(LOG_ERROR, "SRTLA receiver stopped unexpectedly");
     }
@@ -797,6 +821,15 @@ obs_properties_t* source_properties(void*) {
 
     obs_property_t* streamid = obs_properties_add_text(properties, setting_streamid, obs_module_text("StreamId"), OBS_TEXT_PASSWORD);
     obs_property_set_long_description(streamid, obs_module_text("StreamId.Description"));
+    
+    obs_property_t* target_latency = obs_properties_add_int(properties, setting_target_latency_ms, 
+                                                            obs_module_text("TargetBuffer"), 20, 8000, 10);
+    obs_property_set_long_description(target_latency, obs_module_text("TargetBuffer.Description"));
+    
+    obs_property_t* catch_up = obs_properties_add_float(properties, setting_catch_up_speed_pct,
+                                                        obs_module_text("CatchUpSpeed"), 0.0, 20.0, 0.5);
+    obs_property_set_long_description(catch_up, obs_module_text("CatchUpSpeed.Description"));
+    
     return properties;
 }
 
@@ -805,6 +838,8 @@ void source_defaults(obs_data_t* settings) {
     obs_data_set_default_string(settings, setting_passphrase, "");
     obs_data_set_default_int(settings, setting_pbkeylen, default_pbkeylen);
     obs_data_set_default_string(settings, setting_streamid, "");
+    obs_data_set_default_int(settings, setting_target_latency_ms, default_target_latency_ms);
+    obs_data_set_default_double(settings, setting_catch_up_speed_pct, default_catch_up_speed_pct);
 }
 
 // Designated initializers are C++20; MSVC rejects them in C++17 mode.
