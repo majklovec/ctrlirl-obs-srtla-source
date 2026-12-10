@@ -30,7 +30,7 @@ jobs:
             # new_tag; only expose it when a bump actually created a new tag.
             new_tag: ${{ steps.tag.outputs.part != 'none' && steps.tag.outputs.new_tag || '' }}
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@v7
               with:
                   fetch-depth: 0
 
@@ -73,17 +73,20 @@ jobs:
                       platform: windows
                       artifact: obs-srtla-source-windows-x64
                       e2e: false
-                    - name: macOS x86_64
-                      os: macos-15-intel
+                    # Apple and GitHub Actions are ending Intel macOS support;
+                    # the x86_64 macOS jobs are gone and Homebrew no longer
+                    # ships x86_64 OpenSSL. Apple Silicon is the supported target.
+                    - name: macOS arm64
+                      os: macos-15
                       platform: macos
-                      artifact: obs-srtla-source-macos-x86_64
+                      artifact: obs-srtla-source-macos-arm64
                       e2e: false
         name: Build (${{ matrix.name }})
         runs-on: ${{ matrix.os }}
         env:
             NEW_TAG: ${{ needs.version.outputs.new_tag }}
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@v7
               with:
                   ref: ${{ needs.version.outputs.new_tag || github.sha }}
 
@@ -91,7 +94,7 @@ jobs:
             # before the release version is written into that file.
             - name: Cache OBS dependencies (Windows)
               if: matrix.platform == 'windows'
-              uses: actions/cache@v4
+              uses: actions/cache@v6
               with:
                   path: .deps
                   key: obs-deps-windows-x64-${{ hashFiles('buildspec.json', 'cmake/common/buildspec_common.cmake', 'cmake/windows/buildspec.cmake') }}
@@ -136,7 +139,7 @@ jobs:
               with:
                   obs: "31"
                   qt: true
-                  arch: x86_64
+                  arch: arm64
 
             - name: Install OpenSSL (macOS)
               if: matrix.platform == 'macos'
@@ -155,7 +158,7 @@ jobs:
                     -S .
                     -B build
                     -G Xcode
-                    -DCMAKE_OSX_ARCHITECTURES=x86_64
+                    -DCMAKE_OSX_ARCHITECTURES=arm64
                     -DCMAKE_OSX_DEPLOYMENT_TARGET="$deployment_target"
                     -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
                   )
@@ -260,7 +263,7 @@ jobs:
                   Move-Item "release\obs-srtla-source-$env:PLUGIN_VERSION-windows-x64-installer.exe" "dist\$base-installer.exe"
                   Get-ChildItem dist
 
-            - uses: actions/upload-artifact@v4
+            - uses: actions/upload-artifact@v7
               with:
                   name: ${{ matrix.artifact }}
                   path: dist/*
@@ -271,7 +274,7 @@ jobs:
         if: needs.version.outputs.new_tag != ''
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/download-artifact@v4
+            - uses: actions/download-artifact@v8
               with:
                   path: artifacts
                   pattern: obs-srtla-source-*
