@@ -230,11 +230,16 @@ jobs:
                     "$archive"
                   # The package payload must hold only the staged bundle with
                   # its locale files and license notices.
+                  # --expand-full decompresses the payload, so the BOM is
+                  # readable; a file under it lists the installed files.
                   expanded="$(mktemp -d)/expanded"
-                  pkgutil --expand "$archive" "$expanded"
-                  inner="$(find "$expanded" -type f -name '*.pkg' -print -quit)"
-                  [[ -n "$inner" ]] || { echo "The product archive has no payload package" >&2; exit 1; }
-                  contents="$(pkgutil --payload-files "$inner")"
+                  pkgutil --expand-full "$archive" "$expanded"
+                  bom="$(find "$expanded" -type f -name 'PackageInfo' -print -quit)"
+                  [[ -n "$bom" ]] || {
+                    echo "The product archive has no payload BOM" >&2
+                    find "$expanded" >&2
+                    exit 1; }
+                  contents="$(pkgutil --payload-files "$bom")"
                   grep -Fq 'Application Support/obs-studio/staging/obs-srtla-source.plugin/Contents/MacOS/obs-srtla-source' <<< "$contents" || {
                     echo "The staged plugin binary is missing from the payload:" >&2
                     sed -n '1,60p' <<< "$contents" >&2
