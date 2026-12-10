@@ -209,6 +209,8 @@ jobs:
                   mkdir -p payload/staging
                   ditto "$plugin" payload/staging/obs-srtla-source.plugin
                   identifier="$(sed -nE 's/^ *"bundleId": *"([^"]*)".*/\1/p' buildspec.json)"
+                  # pkgbuild fails when the output directory does not exist.
+                  mkdir -p build/pkg
                   pkgbuild \
                     --root payload \
                     --scripts installer/macos/scripts \
