@@ -220,6 +220,8 @@ jobs:
                     build/pkg/plugin.pkg
                   # productbuild needs a distribution file; synthesize a plain
                   # one (non-customizable, no choices) for the staged package.
+                  # Like pkgbuild, it does not create the output directory.
+                  mkdir -p dist
                   productbuild \
                     --synthesize --package build/pkg/plugin.pkg build/pkg/Distribution
                   productbuild \
