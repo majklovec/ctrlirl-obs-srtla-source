@@ -232,8 +232,13 @@ jobs:
                   # its locale files and license notices.
                   expanded="$(mktemp -d)/expanded"
                   pkgutil --expand "$archive" "$expanded"
-                  contents="$(pkgutil --payload-files "$expanded/$identifier.plugin.pkg")"
-                  grep -Fq 'Application Support/obs-studio/staging/obs-srtla-source.plugin/Contents/MacOS/obs-srtla-source' <<< "$contents"
+                  inner="$(find "$expanded" -name '*.pkg' -print -quit)"
+                  [[ -n "$inner" ]] || { echo "The product archive has no payload package" >&2; exit 1; }
+                  contents="$(pkgutil --payload-files "$inner")"
+                  # Debug dump: the payload layout must match the postinstall source.
+                  sed -n '1,60p' <<< "$contents"
+                  grep -Fq 'Application Support/obs-studio/staging/obs-srtla-source.plugin/Contents/MacOS/obs-srtla-source' <<< "$contents" || {
+                    echo "The staged plugin binary is missing from the payload" >&2; exit 1; }
                   grep -Fq 'Contents/Resources/locale/en-US.ini' <<< "$contents"
                   for license in srtla spdlog libsrt; do
                     grep -Fq "Contents/Resources/licenses/LICENSE-$license.txt" <<< "$contents"
