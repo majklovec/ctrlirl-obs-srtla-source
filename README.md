@@ -27,11 +27,15 @@ program.
   against the `srt.dll` that OBS Studio itself ships (from obs-deps); DLLs
   have separate symbol namespaces, so no clash is possible there. libsrt
   messages appear in the OBS log with the prefix `[ctrlirl-obs-srtla-source] libsrt:`.
-- **SRT + decode pipeline.** Each source opens a libsrt listener on an
-  ephemeral loopback port. The embedded receiver accepts the bonded SRTLA
-  links on the configured UDP port and forwards the reassembled SRT traffic
-  to that listener. FFmpeg reads the SRT payload as MPEG-TS, demuxes it,
-  decodes it (e.g. H.264/HEVC with AAC), and sends timestamped frames to OBS.
+- **SRT + decode pipeline.** Each source terminates SRT on a libsrt listener
+  bound to loopback (`127.0.0.1`) on an ephemeral port, purely inside the
+  process — it is not reachable from the network, so SRT itself opens no port
+  that has to exist outside OBS or be allowed through a firewall. The one and
+  only inbound port is the SRTLA UDP port configured per source. The embedded
+  receiver accepts the bonded SRTLA links on that UDP port and forwards the
+  reassembled SRT traffic to the loopback listener. FFmpeg reads the SRT
+  payload as MPEG-TS, demuxes it, decodes it (e.g. H.264/HEVC with AAC), and
+  sends timestamped frames to OBS.
   Decoded video and audio are passed to OBS in their native format whenever
   OBS supports it (8/10-bit YUV 4:2:0, 4:2:2, 4:4:4, NV12, P010, HDR PQ/HLG;
   integer or float audio in mono, stereo, 2.1, 4.0, 4.1, 5.1 or 7.1), so the
@@ -45,6 +49,30 @@ libobs, FFmpeg 5.1 or newer (`libavformat`, `libavcodec`, `libavutil`,
 `srt.dll`. On Linux and macOS the embedded libsrt is linked against the
 system OpenSSL 3 `libcrypto`, which OBS itself pulls in on those platforms.
 No system libsrt and no `srtla_rec` are needed.
+
+### Why a loopback SRT listener?
+
+The loopback listener looks like an extra socket, so it is worth explaining
+why the data cannot simply be passed in memory:
+
+- SRTLA relays wire-level SRT packets, not MPEG-TS. The SRT handshake, AES
+  decryption, retransmissions and reordering all live in that packet layer,
+  and only a libsrt endpoint can turn them back into a byte stream. libsrt
+  requires real UDP sockets; it has no in-memory transport.
+- Skipping the hop would therefore mean forking the embedded srtla receiver
+  *and* reimplementing SRT termination on top of it. That loses passphrase
+  enforcement, stream ID rejection, `LOSSMAXTTL` handling and the encryption
+  statistics the source settings and `GetSrtStats` build on.
+- The decode path is already buffer-based: FFmpeg reads from a custom AVIO
+  callback, not from a URL, so the loopback socket is the only piece of the
+  pipeline that touches a socket API.
+- A loopback listener costs essentially nothing: one UDP socket bound to
+  `127.0.0.1` on a random port, unreachable from any other machine, with no
+  firewall rule and no port to configure. Its copying overhead is negligible
+  next to H.264/HEVC decoding.
+
+In short, the network exposure is removed — that is what a loopback bind
+achieves — while the socket itself stays because terminating SRT requires it.
 
 ## Build
 
@@ -273,7 +301,9 @@ install -Dm755 build_x86_64/ctrlirl-obs-srtla-source.so \
 install -Dm644 -t "$PLUGIN_DIR/data/locale" data/locale/*.ini
 ```
 
-`./scripts/install.sh` from the repository performs the same steps.
+`./scripts/install.sh` performs the same steps and can be run from any
+directory — it resolves all paths relative to the repository root and reports
+a clear error if the plugin has not been built yet.
 
 OBS shows the plugin in Czech when its interface language is set to Czech,
 and falls back to English for any missing text.
@@ -304,8 +334,10 @@ Without the installer, `.\scripts\build-windows.ps1 -InstallToObs` (from an
 elevated prompt, OBS closed) copies the build output into the OBS folder
 found in the registry, or into `-ObsDir <folder>`.
 
-The receiver listens on a UDP port; allow `obs64.exe` through the Windows
-firewall for inbound UDP on that port, or the SRTLA sender cannot reach it.
+The receiver listens on the SRTLA UDP port only — SRT terminates on a
+loopback listener that never touches the network. Allow `obs64.exe` through
+the Windows firewall for inbound UDP on the SRTLA Listen Port, or the SRTLA
+sender cannot reach it; no separate SRT port needs opening.
 
 ### macOS
 
@@ -401,6 +433,28 @@ The OBS log shows `SRT stream connected (AES-256 encrypted)` or
 `(unencrypted)` for each stream. A wrong or missing passphrase appears as
 `srtla: ... SRT connection rejected before established`, and a wrong stream
 ID as `rejected SRT stream: stream ID "..." does not match`.
+
+### Audio glitches and stream robustness
+
+Packet loss and reordering on bonded links surface as audio glitches. The
+plugin repairs decoder timing instead of letting drift accumulate:
+
+- **Keyframe gating.** Video decoding starts at the first keyframe: frames
+  before it, and all audio while the video is still unprimed, are dropped.
+  Audio-only streams start immediately.
+- **Gap handling.** Small PTS discontinuities (up to 70 ms) pass through.
+  Larger ones are bridged by inserting concealment silence (a low-level
+  dithered signal around −80 dBFS, not bare zeros) and holding the timing
+  anchor. A discontinuity larger than 2 seconds resets the timing anchor and
+  flushes the audio decoder to re-sync.
+- **Corrupt-audio recovery.** After 10 consecutive audio decode errors the
+  audio decoder is flushed to clear its buffers; video is never flushed, so a
+  glitch never blanks a whole GOP.
+- **Visibility.** Repairs are logged to the OBS log, for example
+  `audio: ... decoding errors, flushing decoder` and
+  `audio: ... s discontinuity, resetting timing anchor`. The
+  `GetSrtStats` numbers (missing/reordered/late packets, backoff) show
+  whether the sender's links are the cause.
 
 ### Bonded-link reordering
 
