@@ -2,6 +2,7 @@
 #include "ring_buffer.h"
 #include "audio_controller.h"
 #include <libavformat/avformat.h>
+#include <libavcodec/codec_id.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
 #include <libavutil/time.h>
@@ -36,6 +37,26 @@ struct ingest_pipeline {
 
     /* audio controller state lives here; see audio_controller.h */
     void            *audio;
+
+    /* decoders, owned and only touched by the demux thread */
+    AVCodecContext  *video_dec;
+    AVCodecContext  *audio_dec;
+    int              video_index;
+    int              audio_index;
+
+    /* decoded-frame output */
+    void            *cb_opaque;
+    pipeline_video_cb video_cb;
+    pipeline_audio_cb audio_cb;
+
+    /* §10.6 keyframe gating: drop everything until the first video keyframe */
+    int              primed;
+
+    /* timestamp mapping: first frame's media PTS becomes the wall clock
+     * capture time, so both streams share one origin. */
+    int              origin_set;
+    int64_t          media_origin_ns;
+    int64_t          clock_origin_ns;
 };
 
 static int avio_read_packet(void *opaque, uint8_t *buf, int buf_size)
@@ -97,6 +118,32 @@ static AVFormatContext *open_buffer_input(ingest_pipeline_t *p)
     return fmt;
 }
 
+/* Find the best stream for a media type and open its decoder. Returns the
+ * stream index, or a negative AVERROR on failure. */
+static int open_decoder(AVFormatContext *fmt, enum AVMediaType type, AVCodecContext **out_dec)
+{
+    const AVCodec *codec = NULL;
+    int index = av_find_best_stream(fmt, type, -1, -1, &codec, 0);
+    if (index < 0)
+        return index;
+
+    const AVCodecParameters *params = fmt->streams[index]->codecpar;
+    AVCodecContext *dec = avcodec_alloc_context3(codec);
+    if (!dec)
+        return AVERROR(ENOMEM);
+    if (avcodec_parameters_to_context(dec, params) < 0) {
+        avcodec_free_context(&dec);
+        return AVERROR(EINVAL);
+    }
+    int ret = avcodec_open2(dec, codec, NULL);
+    if (ret < 0) {
+        avcodec_free_context(&dec);
+        return ret;
+    }
+    *out_dec = dec;
+    return index;
+}
+
 /* Size buffer from target latency per §10.2 */
 static size_t compute_buffer_bytes(int bitrate_kbps, int target_latency_ms)
 {
@@ -114,7 +161,9 @@ static void *demux_thread(void *arg)
 {
     ingest_pipeline_t *p = arg;
     AVPacket *pkt = av_packet_alloc();
-    int consecutive_errors = 0;
+    AVFrame *frame = av_frame_alloc();
+    int consecutive_demux_errors = 0;
+    int consecutive_audio_errors = 0;
 
     while (!atomic_load(&p->demux_stop)) {
         int r = av_read_frame(p->fmt, pkt);
@@ -124,7 +173,7 @@ static void *demux_thread(void *arg)
 
         if (r < 0) {
             av_packet_unref(pkt);
-            if (++consecutive_errors > 50) {
+            if (++consecutive_demux_errors > 50) {
                 blog(LOG_WARNING, "[srtla] demux persistent error: %s — rebuilding decoder",
                      av_err2str(r));
                 atomic_store(&p->decoder_needs_rebuild, 1);
@@ -133,14 +182,98 @@ static void *demux_thread(void *arg)
             av_usleep(100 * 1000);
             continue;
         }
-        consecutive_errors = 0;
+        consecutive_demux_errors = 0;
 
-        /* Keyframe gating, audio controller, decode, submit to OBS — see §10. */
-        /* TODO: Call handle_packet when implemented */
+        /* §10.6 keyframe gating: drop all packets until first video keyframe */
+        if (!p->primed) {
+            if (p->video_index >= 0 && pkt->stream_index == p->video_index &&
+                (pkt->flags & AV_PKT_FLAG_KEY)) {
+                p->primed = 1;
+            } else {
+                av_packet_unref(pkt);
+                continue;
+            }
+        }
+
+        /* Decode and output */
+        if (pkt->stream_index == p->video_index && p->video_dec) {
+            int ret = avcodec_send_packet(p->video_dec, pkt);
+            if (ret < 0 && ret != AVERROR(EAGAIN)) {
+                /* Video decode error; do NOT flush video decoder per §10.5 */
+            } else {
+                while (ret >= 0) {
+                    ret = avcodec_receive_frame(p->video_dec, frame);
+                    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                        break;
+                    if (ret < 0)
+                        break;
+                    if (p->video_cb) {
+                        uint64_t pts_ns = 0;
+                        if (!p->origin_set && frame->best_effort_timestamp != AV_NOPTS_VALUE) {
+                            p->origin_set = 1;
+                            p->media_origin_ns = av_rescale_q(frame->best_effort_timestamp,
+                                                              p->fmt->streams[p->video_index]->time_base,
+                                                              (AVRational){1, 1000000000});
+                            p->clock_origin_ns = (int64_t)av_gettime();
+                        }
+                        if (p->origin_set && frame->best_effort_timestamp != AV_NOPTS_VALUE) {
+                            int64_t media_ns = av_rescale_q(frame->best_effort_timestamp,
+                                                            p->fmt->streams[p->video_index]->time_base,
+                                                            (AVRational){1, 1000000000});
+                            pts_ns = (uint64_t)(p->clock_origin_ns + (media_ns - p->media_origin_ns));
+                        }
+                        p->video_cb(p->cb_opaque, frame, pts_ns, frame->flags & AV_FRAME_FLAG_KEY);
+                    }
+                    av_frame_unref(frame);
+                }
+            }
+        } else if (pkt->stream_index == p->audio_index && p->audio_dec) {
+            int ret = avcodec_send_packet(p->audio_dec, pkt);
+            if (ret < 0 && ret != AVERROR(EAGAIN)) {
+                consecutive_audio_errors++;
+                /* §10.5: flush audio decoder after 10 consecutive errors */
+                if (consecutive_audio_errors >= 10) {
+                    blog(LOG_WARNING, "[srtla] audio decoder: flushing after %d consecutive errors",
+                         consecutive_audio_errors);
+                    avcodec_flush_buffers(p->audio_dec);
+                    consecutive_audio_errors = 0;
+                }
+            } else {
+                consecutive_audio_errors = 0;
+                while (ret >= 0) {
+                    ret = avcodec_receive_frame(p->audio_dec, frame);
+                    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                        break;
+                    if (ret < 0)
+                        break;
+                    if (p->audio_cb) {
+                        uint64_t pts_ns = 0;
+                        if (!p->origin_set && frame->best_effort_timestamp != AV_NOPTS_VALUE) {
+                            p->origin_set = 1;
+                            int aidx = p->audio_index >= 0 ? p->audio_index : 0;
+                            p->media_origin_ns = av_rescale_q(frame->best_effort_timestamp,
+                                                              p->fmt->streams[aidx]->time_base,
+                                                              (AVRational){1, 1000000000});
+                            p->clock_origin_ns = (int64_t)av_gettime();
+                        }
+                        if (p->origin_set && frame->best_effort_timestamp != AV_NOPTS_VALUE) {
+                            int aidx = p->audio_index >= 0 ? p->audio_index : 0;
+                            int64_t media_ns = av_rescale_q(frame->best_effort_timestamp,
+                                                            p->fmt->streams[aidx]->time_base,
+                                                            (AVRational){1, 1000000000});
+                            pts_ns = (uint64_t)(p->clock_origin_ns + (media_ns - p->media_origin_ns));
+                        }
+                        p->audio_cb(p->cb_opaque, frame, pts_ns);
+                    }
+                    av_frame_unref(frame);
+                }
+            }
+        }
 
         av_packet_unref(pkt);
     }
     av_packet_free(&pkt);
+    av_frame_free(&frame);
     return NULL;
 }
 
@@ -165,6 +298,8 @@ static void pipeline_stop(ingest_pipeline_t *p)
     }
 
     /* 4. FFmpeg freed only after its reader thread is gone. */
+    if (p->video_dec) { avcodec_free_context(&p->video_dec); }
+    if (p->audio_dec) { avcodec_free_context(&p->audio_dec); }
     if (p->fmt) { avformat_close_input(&p->fmt); p->fmt = NULL; }
 
     /* 5. Buffer freed only after both producer and consumer are gone. */
@@ -193,6 +328,36 @@ ingest_pipeline_t *ingest_pipeline_create(int bitrate_kbps, int target_latency_m
 
     p->fmt = open_buffer_input(p);
     if (!p->fmt) {
+        pipeline_stop(p);
+        free(p);
+        return NULL;
+    }
+
+    /* Open decoders for video and audio streams (optional; at least one must
+     * be present). Failures are logged but do not abort the pipeline. */
+    int vret = open_decoder(p->fmt, AVMEDIA_TYPE_VIDEO, &p->video_dec);
+    if (vret >= 0) {
+        p->video_index = vret;
+        const AVCodecParameters *par = p->fmt->streams[vret]->codecpar;
+        blog(LOG_INFO, "[srtla] video stream: %dx%d", par->width, par->height);
+    } else {
+        p->video_index = -1;
+        blog(LOG_WARNING, "[srtla] no decodable video stream");
+    }
+
+    int aret = open_decoder(p->fmt, AVMEDIA_TYPE_AUDIO, &p->audio_dec);
+    if (aret >= 0) {
+        p->audio_index = aret;
+        const AVCodecParameters *par = p->fmt->streams[aret]->codecpar;
+        blog(LOG_INFO, "[srtla] audio stream: %d Hz, %d channels",
+             par->sample_rate, par->ch_layout.nb_channels);
+    } else {
+        p->audio_index = -1;
+        blog(LOG_WARNING, "[srtla] no decodable audio stream");
+    }
+
+    if (p->video_index < 0 && p->audio_index < 0) {
+        blog(LOG_ERROR, "[srtla] stream has no supported audio or video");
         pipeline_stop(p);
         free(p);
         return NULL;
@@ -227,6 +392,16 @@ void ingest_pipeline_destroy(ingest_pipeline_t *p)
     if (!p) return;
     pipeline_stop(p);
     free(p);
+}
+
+void ingest_pipeline_set_callbacks(ingest_pipeline_t *p, void *opaque,
+                                   pipeline_video_cb video_cb,
+                                   pipeline_audio_cb audio_cb)
+{
+    if (!p) return;
+    p->cb_opaque = opaque;
+    p->video_cb = video_cb;
+    p->audio_cb = audio_cb;
 }
 
 void *ingest_pipeline_get_ring_buffer(ingest_pipeline_t *p)

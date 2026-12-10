@@ -11,7 +11,13 @@
 extern "C" {
     typedef struct ring_buffer ring_buffer_t;
     typedef struct ingest_pipeline ingest_pipeline_t;
+    typedef void (*pipeline_video_cb)(void *opaque, const void *frame, uint64_t pts_ns,
+                                      int is_keyframe);
+    typedef void (*pipeline_audio_cb)(void *opaque, const void *frame, uint64_t pts_ns);
     ingest_pipeline_t *ingest_pipeline_create(int bitrate_kbps, int target_latency_ms);
+    void ingest_pipeline_set_callbacks(ingest_pipeline_t *p, void *opaque,
+                                       pipeline_video_cb video_cb,
+                                       pipeline_audio_cb audio_cb);
     void ingest_pipeline_destroy(ingest_pipeline_t *p);
     void *ingest_pipeline_get_ring_buffer(ingest_pipeline_t *p);
 }
@@ -515,6 +521,132 @@ class MediaDecoder {
     bool downmix_logged_ = false;
 };
 
+// Bridges the ingest pipeline's C callbacks to OBS frame output. Reuses the
+// same format/colorspace/conversion logic as MediaDecoder.
+struct FrameOutput {
+    obs_source_t* source;
+    SwsContext* scaler = nullptr;
+    AVFrame* converted = nullptr;
+    SwrContext* resampler = nullptr;
+    AVFrame* downmixed = nullptr;
+    obs_source_frame frame{};
+    video_colorspace color_space = VIDEO_CS_DEFAULT;
+    video_range_type color_range = VIDEO_RANGE_DEFAULT;
+    bool color_valid = false;
+    bool downmix_logged = false;
+    
+    explicit FrameOutput(obs_source_t* src) : source(src) {}
+    
+    ~FrameOutput() {
+        if (scaler) sws_freeContext(scaler);
+        if (converted) av_frame_free(&converted);
+        if (resampler) swr_free(&resampler);
+        if (downmixed) av_frame_free(&downmixed);
+    }
+    
+    const AVFrame* convert_to_i420(const AVFrame* decoded) {
+        scaler = sws_getCachedContext(scaler, decoded->width, decoded->height,
+                                      static_cast<AVPixelFormat>(decoded->format), decoded->width,
+                                      decoded->height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!scaler) return nullptr;
+        if (!converted || converted->width != decoded->width || converted->height != decoded->height) {
+            converted = av_frame_alloc();
+            if (!converted) return nullptr;
+            converted->format = AV_PIX_FMT_YUV420P;
+            converted->width = decoded->width;
+            converted->height = decoded->height;
+            if (av_frame_get_buffer(converted, 0) < 0) {
+                av_frame_free(&converted);
+                return nullptr;
+            }
+        }
+        if (sws_scale(scaler, decoded->data, decoded->linesize, 0, decoded->height, converted->data, converted->linesize) <= 0)
+            return nullptr;
+        return converted;
+    }
+    
+    void output_video(const AVFrame* decoded, uint64_t timestamp) {
+        video_format format = obs_video_format(decoded->format);
+        const AVFrame* image = decoded;
+        if (format == VIDEO_FORMAT_NONE) {
+            format = VIDEO_FORMAT_I420;
+            image = convert_to_i420(decoded);
+            if (!image) return;
+        }
+        const video_colorspace space = obs_colorspace(decoded);
+        const video_range_type range = decoded->color_range == AVCOL_RANGE_JPEG ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
+        if (format != frame.format || space != color_space || range != color_range) {
+            frame.format = format;
+            color_space = space;
+            color_range = range;
+            color_valid = video_format_get_parameters_for_format(space, range, format, frame.color_matrix, frame.color_range_min, frame.color_range_max);
+        }
+        if (!color_valid) return;
+        frame.width = static_cast<uint32_t>(image->width);
+        frame.height = static_cast<uint32_t>(image->height);
+        frame.timestamp = timestamp;
+        frame.full_range = range == VIDEO_RANGE_FULL;
+        frame.trc = obs_trc(decoded->color_trc);
+        for (size_t plane = 0; plane < MAX_AV_PLANES; ++plane) {
+            frame.data[plane] = image->data[plane];
+            frame.linesize[plane] = static_cast<uint32_t>(image->linesize[plane]);
+        }
+        obs_source_output_video(source, &frame);
+    }
+    
+    const AVFrame* downmix_to_stereo(const AVFrame* decoded) {
+        if (!resampler) resampler = swr_alloc();
+        if (!downmixed) downmixed = av_frame_alloc();
+        if (!resampler || !downmixed) return nullptr;
+        if (!downmix_logged) {
+            downmix_logged = true;
+            plugin_log(LOG_INFO, "audio downmixed to stereo");
+        }
+        int result = AVERROR_INPUT_CHANGED;
+        for (int attempt = 0; attempt < 2 && result == AVERROR_INPUT_CHANGED; ++attempt) {
+            if (attempt > 0) swr_close(resampler);
+            av_frame_unref(downmixed);
+            downmixed->format = AV_SAMPLE_FMT_FLTP;
+            downmixed->sample_rate = decoded->sample_rate;
+            av_channel_layout_default(&downmixed->ch_layout, 2);
+            result = swr_convert_frame(resampler, downmixed, decoded);
+        }
+        return result < 0 ? nullptr : downmixed;
+    }
+    
+    void output_audio(const AVFrame* decoded, uint64_t timestamp) {
+        const AVFrame* samples = decoded;
+        obs_source_audio audio{};
+        audio.format = obs_audio_format(decoded->format);
+        audio.speakers = obs_speakers(decoded->ch_layout);
+        if (audio.format == AUDIO_FORMAT_UNKNOWN || audio.speakers == SPEAKERS_UNKNOWN) {
+            samples = downmix_to_stereo(decoded);
+            if (!samples) return;
+            audio.format = AUDIO_FORMAT_FLOAT_PLANAR;
+            audio.speakers = SPEAKERS_STEREO;
+        }
+        audio.samples_per_sec = static_cast<uint32_t>(samples->sample_rate);
+        audio.frames = static_cast<uint32_t>(samples->nb_samples);
+        audio.timestamp = timestamp;
+        const int planes = av_sample_fmt_is_planar(static_cast<AVSampleFormat>(samples->format)) ? samples->ch_layout.nb_channels : 1;
+        for (int plane = 0; plane < planes; ++plane)
+            audio.data[plane] = samples->extended_data[plane];
+        obs_source_output_audio(source, &audio);
+    }
+};
+
+/* C callbacks for ingest pipeline */
+static void pipeline_video_callback(void* opaque, const void* frame, uint64_t pts_ns, int is_keyframe) {
+    (void)is_keyframe;
+    auto* out = static_cast<FrameOutput*>(opaque);
+    out->output_video(static_cast<const AVFrame*>(frame), pts_ns);
+}
+
+static void pipeline_audio_callback(void* opaque, const void* frame, uint64_t pts_ns) {
+    auto* out = static_cast<FrameOutput*>(opaque);
+    out->output_audio(static_cast<const AVFrame*>(frame), pts_ns);
+}
+
 // Settings that require restarting the receiver when they change. The
 // passphrase and stream ID apply to every SRT connection the sender makes.
 struct ReceiverConfig {
@@ -746,6 +878,12 @@ class SrtlaSource {
         
         plugin_log(LOG_INFO, "ingest pipeline started: target buffer %d ms, catch-up speed %.1f%%",
                    target_latency_ms, config_.catch_up_speed_pct);
+
+        /* Register decoded-frame callbacks so OBS receives video and audio. */
+        FrameOutput output(source_);
+        ingest_pipeline_set_callbacks(pipeline, &output,
+                                      pipeline_video_callback,
+                                      pipeline_audio_callback);
 
         ring_buffer_t *rb = static_cast<ring_buffer_t *>(ingest_pipeline_get_ring_buffer(pipeline));
         srtla_embed::EmbeddedSrtlaReceiver receiver;
