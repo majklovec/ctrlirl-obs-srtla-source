@@ -6,7 +6,7 @@
 
 namespace {
 
-constexpr char vendor_name[] = "obs-srtla-source";
+constexpr char vendor_name[] = "ctrlirl-obs-srtla-source";
 constexpr char request_type[] = "GetSrtStats";
 proc_handler_t* websocket_handler = nullptr;
 void* vendor = nullptr;
@@ -34,7 +34,7 @@ void get_srt_stats(obs_data_t* request, obs_data_t* response, void*) {
         set_error(response, "Source not found");
         return;
     }
-    if (std::strcmp(obs_source_get_unversioned_id(source), "srtla_source") != 0) {
+    if (std::strcmp(obs_source_get_unversioned_id(source), "ctrlirl_srtla_source") != 0) {
         obs_source_release(source);
         set_error(response, "Source is not an SRTLA source");
         return;

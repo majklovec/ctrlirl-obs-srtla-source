@@ -1,5 +1,5 @@
 #!/bin/bash
-# OBS SRTLA Source: pkg postinstall script.
+# Ctrl-IRL OBS SRTLA Source: pkg postinstall script.
 #
 # The .pkg payload stages the plugin bundle under
 # /Library/Application Support/obs-studio/staging, because a root-run
@@ -28,13 +28,13 @@ if [ -z "$user_home" ] || [ ! -d "$user_home" ]; then
     exit 1
 fi
 
-stage="/Library/Application Support/obs-studio/staging/obs-srtla-source.plugin"
+stage="/Library/Application Support/obs-studio/staging/ctrlirl-obs-srtla-source.plugin"
 if [ ! -d "$stage" ]; then
     echo "The staged plugin bundle is missing from the installer payload." >&2
     exit 1
 fi
 
-dest="$user_home/Library/Application Support/obs-studio/plugins/obs-srtla-source.plugin"
+dest="$user_home/Library/Application Support/obs-studio/plugins/ctrlirl-obs-srtla-source.plugin"
 mkdir -p "$(dirname "$dest")"
 rm -rf "$dest"
 

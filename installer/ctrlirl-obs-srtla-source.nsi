@@ -1,8 +1,8 @@
-; NSIS installer for the OBS SRTLA Source plugin (Windows x64).
+; NSIS installer for the Ctrl-IRL OBS SRTLA Source plugin (Windows x64).
 ;
 ; Built by the CMake `installer` target (cmake/windows/installer.cmake), which
 ; stages the plugin in an OBS-like layout and passes these defines:
-;   PLUGIN_NAME          module name, e.g. obs-srtla-source
+;   PLUGIN_NAME          module name, e.g. ctrlirl-obs-srtla-source
 ;   PLUGIN_DISPLAY_NAME  human-readable name
 ;   PLUGIN_VERSION       X.Y.Z
 ;   PLUGIN_AUTHOR        publisher shown in Apps & features

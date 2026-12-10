@@ -25,15 +25,15 @@
       }
     }
   },
-  "name": "obs-srtla-source",
-  "displayName": "OBS SRTLA Source",
+  "name": "ctrlirl-obs-srtla-source",
+  "displayName": "Ctrl-IRL OBS SRTLA Source",
   "version": "1.0.0",
-  "author": "OBS SRTLA Source contributors",
+  "author": "Ctrl-IRL OBS SRTLA Source contributors",
   "website": "",
   "email": "",
   "platformConfig": {
     "macos": {
-      "bundleId": "com.obsproject.obs-srtla-source"
+      "bundleId": "com.ctrlirl.obs-srtla-source"
     }
   }
 }

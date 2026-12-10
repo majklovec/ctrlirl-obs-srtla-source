@@ -2,7 +2,7 @@
 #
 # `cmake --build build_x64 --config Release --target installer` stages the
 # plugin like an OBS Studio directory (obs-plugins\64bit + data\obs-plugins)
-# and packages it with installer/obs-srtla-source.nsi into
+# and packages it with installer/ctrlirl-obs-srtla-source.nsi into
 # release/<name>-<version>-windows-x64-installer.exe.
 include_guard(GLOBAL)
 

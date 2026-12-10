@@ -45,7 +45,7 @@ fi
 cmake --preset ubuntu-x86_64
 cmake --build --preset ubuntu-x86_64
 
-plugin="$ROOT_DIR/build_x86_64/obs-srtla-source.so"
+plugin="$ROOT_DIR/build_x86_64/ctrlirl-obs-srtla-source.so"
 if [[ ! -f "$plugin" ]]; then
 	printf 'Error: build completed without producing %s\n' "$plugin" >&2
 	exit 1

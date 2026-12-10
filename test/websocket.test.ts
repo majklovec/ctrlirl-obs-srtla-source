@@ -180,7 +180,7 @@ test("sends authenticated obs-websocket requests over WebSocket", async () => {
                 requestId: message.d.requestId,
                 requestStatus: { result: true, code: 100 },
                 responseData: {
-                  vendorName: "obs-srtla-source",
+                  vendorName: "ctrlirl-obs-srtla-source",
                   requestType: "GetSrtStats",
                   responseData: { success: true, sourceName: "Local Test", connected: false },
                 },
@@ -196,7 +196,7 @@ test("sends authenticated obs-websocket requests over WebSocket", async () => {
   try {
     await client.identify("bun-test-password");
     const response = await client.callVendor({
-      vendorName: "obs-srtla-source",
+      vendorName: "ctrlirl-obs-srtla-source",
       requestType: "GetSrtStats",
       requestData: { sourceName: "Local Test" },
     });
@@ -225,7 +225,7 @@ describe.skipIf(!endpoint)("obs-websocket GetSrtStats integration", () => {
 
   test("returns stats for the configured SRTLA source without secrets", async () => {
     const response = await client.callVendor({
-      vendorName: "obs-srtla-source",
+      vendorName: "ctrlirl-obs-srtla-source",
       requestType: "GetSrtStats",
       requestData: { sourceName },
     });
@@ -256,7 +256,7 @@ console.log("Response:", response);
 
   test("returns a vendor error for a missing source", async () => {
     const response = await client.callVendor({
-      vendorName: "obs-srtla-source",
+      vendorName: "ctrlirl-obs-srtla-source",
       requestType: "GetSrtStats",
       requestData: { sourceName: `${sourceName} (missing)` },
     });

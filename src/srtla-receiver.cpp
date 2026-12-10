@@ -58,7 +58,7 @@ protected:
 			break;
 		}
 		const std::string text(msg.payload.data(), msg.payload.size());
-		blog(level, "[obs-srtla-source] srtla: %s", text.c_str());
+		blog(level, "[ctrlirl-obs-srtla-source] srtla: %s", text.c_str());
 	}
 
 	void flush_() override {}
@@ -93,11 +93,11 @@ void set_socket_buffers(int fd)
 {
 	int size = RECV_BUF_SIZE;
 	if (srtla_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) != 0)
-		blog(LOG_WARNING, "[obs-srtla-source] could not set SRTLA receive buffer: %s",
+		blog(LOG_WARNING, "[ctrlirl-obs-srtla-source] could not set SRTLA receive buffer: %s",
 		     srtla_socket_strerror());
 	size = SEND_BUF_SIZE;
 	if (srtla_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) != 0)
-		blog(LOG_WARNING, "[obs-srtla-source] could not set SRTLA send buffer: %s",
+		blog(LOG_WARNING, "[ctrlirl-obs-srtla-source] could not set SRTLA send buffer: %s",
 		     srtla_socket_strerror());
 }
 
@@ -151,7 +151,7 @@ struct EmbeddedSrtlaReceiver::Impl {
 		try {
 			run_upstream_loop();
 		} catch (const std::exception &error) {
-			blog(LOG_ERROR, "[obs-srtla-source] SRTLA receiver failed: %s",
+			blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] SRTLA receiver failed: %s",
 			     error.what());
 		}
 		running.store(false);
@@ -184,7 +184,7 @@ struct EmbeddedSrtlaReceiver::Impl {
 			if (count < 0) {
 				if (srtla_socket_interrupted())
 					continue;
-				blog(LOG_ERROR, "[obs-srtla-source] SRTLA epoll_wait failed: %s",
+				blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] SRTLA epoll_wait failed: %s",
 				     srtla_socket_strerror());
 				break;
 			}
@@ -250,7 +250,7 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port)
 	impl.stopping.store(false);
 
 	if (srtla_sockets_init() != 0) {
-		blog(LOG_ERROR, "[obs-srtla-source] could not initialize sockets");
+		blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] could not initialize sockets");
 		return false;
 	}
 	impl.sockets_initialized = true;
@@ -259,7 +259,7 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port)
 	if (srtla::utils::NetworkUtils::resolve_srt_address("127.0.0.1", srt_port_text.c_str(),
 							    &impl.srt_addr, RECV_BUF_SIZE,
 							    SEND_BUF_SIZE) < 0) {
-		blog(LOG_ERROR, "[obs-srtla-source] could not resolve local SRT listener");
+		blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] could not resolve local SRT listener");
 		impl.close_all();
 		return false;
 	}
@@ -269,14 +269,14 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port)
 		socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
 	impl.wake_fd = create_wake_socket();
 	if (impl.epoll_fd < 0 || impl.srtla_sock < 0 || impl.wake_fd < 0) {
-		blog(LOG_ERROR, "[obs-srtla-source] could not create SRTLA sockets: %s",
+		blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] could not create SRTLA sockets: %s",
 		     srtla_socket_strerror());
 		impl.close_all();
 		return false;
 	}
 
 	if (srtla_configure_udp_socket(impl.srtla_sock) != 0) {
-		blog(LOG_ERROR, "[obs-srtla-source] could not configure SRTLA socket: %s",
+		blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] could not configure SRTLA socket: %s",
 		     srtla_socket_strerror());
 		impl.close_all();
 		return false;
@@ -285,7 +285,7 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port)
 	int v6only = 0;
 	if (srtla_setsockopt(impl.srtla_sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
 			     sizeof(v6only)) != 0)
-		blog(LOG_WARNING, "[obs-srtla-source] SRTLA socket is IPv6-only: %s",
+		blog(LOG_WARNING, "[ctrlirl-obs-srtla-source] SRTLA socket is IPv6-only: %s",
 		     srtla_socket_strerror());
 	set_socket_buffers(impl.srtla_sock);
 
@@ -295,7 +295,7 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port)
 	listen_addr.sin6_port = htons(srtla_port);
 	if (srtla_bind(impl.srtla_sock, reinterpret_cast<const sockaddr *>(&listen_addr),
 		       sizeof(listen_addr)) != 0) {
-		blog(LOG_ERROR, "[obs-srtla-source] could not bind SRTLA UDP port %u: %s",
+		blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] could not bind SRTLA UDP port %u: %s",
 		     srtla_port, srtla_socket_strerror());
 		impl.close_all();
 		return false;
@@ -305,7 +305,7 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port)
 						  nullptr) != 0 ||
 	    srtla::utils::NetworkUtils::epoll_add(impl.epoll_fd, impl.wake_fd, EPOLLIN,
 						  &impl) != 0) {
-		blog(LOG_ERROR, "[obs-srtla-source] could not register SRTLA sockets: %s",
+		blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] could not register SRTLA sockets: %s",
 		     srtla_socket_strerror());
 		impl.close_all();
 		return false;
@@ -315,7 +315,7 @@ bool EmbeddedSrtlaReceiver::start(uint16_t srtla_port, uint16_t srt_port)
 	try {
 		impl.thread = std::thread(&Impl::loop, &impl);
 	} catch (const std::system_error &error) {
-		blog(LOG_ERROR, "[obs-srtla-source] could not start SRTLA thread: %s",
+		blog(LOG_ERROR, "[ctrlirl-obs-srtla-source] could not start SRTLA thread: %s",
 		     error.what());
 		impl.running.store(false);
 		impl.close_all();
@@ -332,7 +332,7 @@ void EmbeddedSrtlaReceiver::stop()
 		const char one = 1;
 		if (srtla_send(impl.wake_fd, &one, sizeof(one), 0) < 0 &&
 		    !srtla_socket_would_block())
-			blog(LOG_DEBUG, "[obs-srtla-source] SRTLA wakeup failed: %s",
+			blog(LOG_DEBUG, "[ctrlirl-obs-srtla-source] SRTLA wakeup failed: %s",
 			     srtla_socket_strerror());
 	}
 	if (impl.thread.joinable())

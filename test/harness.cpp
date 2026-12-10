@@ -193,7 +193,7 @@ obs_source_t* obs_get_source_by_name(const char* name) {
 void obs_source_release(obs_source_t*) {}
 
 const char* obs_source_get_unversioned_id(const obs_source_t* source) {
-    return source == reinterpret_cast<const obs_source_t*>(0x3) ? "other_source" : "srtla_source";
+    return source == reinterpret_cast<const obs_source_t*>(0x3) ? "other_source" : "ctrlirl_srtla_source";
 }
 
 const char* obs_source_get_name(const obs_source_t* source) {
@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
                          [](void*, calldata_t* data) { calldata_set_ptr(data, "ph", websocket_handler); }, nullptr);
     proc_handler_add(websocket_handler, "void vendor_register(string name, out ptr vendor)",
                      [](void*, calldata_t* data) {
-                         require(std::strcmp(calldata_string(data, "name"), "obs-srtla-source") == 0,
+                         require(std::strcmp(calldata_string(data, "name"), "ctrlirl-obs-srtla-source") == 0,
                                  "vendor name");
                          calldata_set_ptr(data, "vendor", websocket_handler);
                      }, nullptr);

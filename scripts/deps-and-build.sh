@@ -46,6 +46,6 @@ printf 'Building the OBS plugin...\n'
 "$ROOT_DIR/scripts/build.sh"
 
 printf '\nSetup complete.\n'
-printf 'Plugin: %s\n' "$ROOT_DIR/build_x86_64/obs-srtla-source.so"
+printf 'Plugin: %s\n' "$ROOT_DIR/build_x86_64/ctrlirl-obs-srtla-source.so"
 printf 'The SRTLA receiver and libsrt are compiled into the plugin; no srtla_rec helper or system libsrt is needed.\n'
 printf 'The embedded irlserver/srtla code is AGPL-3.0; see README.md (License).\n'

@@ -10,7 +10,7 @@
 # channel layouts, HDR transfer, and how long source update/destroy blocked.
 #
 # usage: test/e2e.sh [PLUGIN.so] [CASE...]
-#   PLUGIN.so  defaults to build_x86_64/obs-srtla-source.so
+#   PLUGIN.so  defaults to build_x86_64/ctrlirl-obs-srtla-source.so
 #   CASE       run only the named cases (see the list at the bottom)
 #
 # environment:
@@ -24,7 +24,7 @@ TEST_DIR="$ROOT_DIR/test"
 WORK_DIR="${E2E_WORK_DIR:-$ROOT_DIR/build_e2e}"
 BASE_PORT="${E2E_BASE_PORT:-17000}"
 
-PLUGIN="$ROOT_DIR/build_x86_64/obs-srtla-source.so"
+PLUGIN="$ROOT_DIR/build_x86_64/ctrlirl-obs-srtla-source.so"
 if [[ $# -gt 0 && "$1" == *.so ]]; then
 	PLUGIN="$(realpath "$1")"
 	shift

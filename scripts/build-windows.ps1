@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds the OBS SRTLA Source plugin for Windows x64 and, optionally, its
+    Builds the Ctrl-IRL OBS SRTLA Source plugin for Windows x64 and, optionally, its
     NSIS installer or installs it straight into OBS Studio.
 
 .DESCRIPTION
@@ -12,8 +12,8 @@
     a few minutes are needed once).
 
     Outputs:
-      build_x64\Release\obs-srtla-source.dll
-      release\obs-srtla-source-<version>-windows-x64-installer.exe  (-Installer)
+      build_x64\Release\ctrlirl-obs-srtla-source.dll
+      release\ctrlirl-obs-srtla-source-<version>-windows-x64-installer.exe  (-Installer)
 
 .PARAMETER Configuration
     CMake configuration to build: Release (default), RelWithDebInfo, Debug or MinSizeRel.
@@ -181,7 +181,7 @@ try {
     Write-Step "Building ($Configuration)"
     Invoke-Checked $cmakeExe @('--build', '--preset', $Preset, '--config', $Configuration, '--parallel')
 
-    $pluginDll = Join-Path $BuildDir "$Configuration\obs-srtla-source.dll"
+    $pluginDll = Join-Path $BuildDir "$Configuration\ctrlirl-obs-srtla-source.dll"
     if (-not (Test-Path -LiteralPath $pluginDll)) {
         Fail "Build finished without producing $pluginDll"
     }
@@ -189,7 +189,7 @@ try {
     if ($Installer) {
         Write-Step 'Building the NSIS installer'
         Invoke-Checked $cmakeExe @('--build', $BuildDir, '--config', $Configuration, '--target', 'installer')
-        $installerExe = Get-ChildItem -LiteralPath (Join-Path $ProjectRoot 'release') -Filter 'obs-srtla-source-*-windows-x64-installer.exe' |
+        $installerExe = Get-ChildItem -LiteralPath (Join-Path $ProjectRoot 'release') -Filter 'ctrlirl-obs-srtla-source-*-windows-x64-installer.exe' |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
     }
 
@@ -205,7 +205,7 @@ try {
             Fail 'OBS Studio is running. Close it before installing the plugin.'
         }
         Invoke-Checked $cmakeExe @('--install', $BuildDir, '--config', $Configuration, '--prefix', $ObsDir)
-        Write-Host "Installed into $ObsDir (obs-plugins\64bit and data\obs-plugins\obs-srtla-source)."
+        Write-Host "Installed into $ObsDir (obs-plugins\64bit and data\obs-plugins\ctrlirl-obs-srtla-source)."
     }
 }
 finally {

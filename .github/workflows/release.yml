@@ -69,22 +69,22 @@ jobs:
                     - name: Linux x86_64
                       os: ubuntu-24.04
                       platform: linux
-                      artifact: obs-srtla-source-linux-x86_64
+                      artifact: ctrlirl-obs-srtla-source-linux-x86_64
                       e2e: true
                     - name: Linux x86_64_26.04
                       os: ubuntu-26.04
                       platform: linux
-                      artifact: obs-srtla-source-linux-26.04-x86_64
+                      artifact: ctrlirl-obs-srtla-source-linux-26.04-x86_64
                       e2e: true
                     - name: Linux arm64
                       os: ubuntu-24.04-arm
                       platform: linux
-                      artifact: obs-srtla-source-linux-arm64
+                      artifact: ctrlirl-obs-srtla-source-linux-arm64
                       e2e: false
                     - name: Windows x64
                       os: windows-2022
                       platform: windows
-                      artifact: obs-srtla-source-windows-x64
+                      artifact: ctrlirl-obs-srtla-source-windows-x64
                       e2e: false
                     # Apple and GitHub Actions are ending Intel macOS support;
                     # the x86_64 macOS jobs are gone and Homebrew no longer
@@ -92,7 +92,7 @@ jobs:
                     - name: macOS arm64
                       os: macos-15
                       platform: macos
-                      artifact: obs-srtla-source-macos-arm64
+                      artifact: ctrlirl-obs-srtla-source-macos-arm64
                       e2e: false
         name: Build (${{ matrix.name }})
         runs-on: ${{ matrix.os }}
@@ -182,9 +182,9 @@ jobs:
                   # --config fails with "no such file or directory: .../Release/libobs.framework/...".
                   cmake "${cmake_args[@]}" "${obs_cmake_options[@]}"
                   cmake --build build --config RelWithDebInfo --parallel
-                  plugin="$(find build -type d -name obs-srtla-source.plugin -print -quit)"
-                  [[ -n "$plugin" ]] || { echo "The build did not produce obs-srtla-source.plugin" >&2; exit 1; }
-                  test -f "$plugin/Contents/MacOS/obs-srtla-source"
+                  plugin="$(find build -type d -name ctrlirl-obs-srtla-source.plugin -print -quit)"
+                  [[ -n "$plugin" ]] || { echo "The build did not produce ctrlirl-obs-srtla-source.plugin" >&2; exit 1; }
+                  test -f "$plugin/Contents/MacOS/ctrlirl-obs-srtla-source"
 
             - name: Package (macOS)
               if: matrix.platform == 'macos'
@@ -193,8 +193,8 @@ jobs:
                   set -euo pipefail
                   # Must match the --config used in Build (macOS) above.
                   cmake --install build --config RelWithDebInfo --prefix staging
-                  plugin=staging/obs-srtla-source.plugin
-                  licenses=staging/share/obs/obs-plugins/obs-srtla-source/licenses
+                  plugin=staging/ctrlirl-obs-srtla-source.plugin
+                  licenses=staging/share/obs/obs-plugins/ctrlirl-obs-srtla-source/licenses
                   test -d "$plugin/Contents/Resources/locale"
                   test -f "$plugin/Contents/Resources/locale/en-US.ini"
                   test -d "$licenses"
@@ -207,7 +207,7 @@ jobs:
                   # ~/Library/Application Support).
                   archive="dist/${{ matrix.artifact }}-$PLUGIN_VERSION-installer.pkg"
                   mkdir -p payload/staging
-                  ditto "$plugin" payload/staging/obs-srtla-source.plugin
+                  ditto "$plugin" payload/staging/ctrlirl-obs-srtla-source.plugin
                   identifier="$(sed -nE 's/^ *"bundleId": *"([^"]*)".*/\1/p' buildspec.json)"
                   # pkgbuild fails when the output directory does not exist.
                   mkdir -p build/pkg
@@ -247,7 +247,7 @@ jobs:
                   rm -rf "$work"
                   [[ -n "$contents" ]] || { echo "The product archive has no payload" >&2; exit 1; }
                   # The payload lists the staged source paths under ./staging.
-                  grep -Fq './staging/obs-srtla-source.plugin/Contents/MacOS/obs-srtla-source' <<< "$contents" || {
+                  grep -Fq './staging/ctrlirl-obs-srtla-source.plugin/Contents/MacOS/ctrlirl-obs-srtla-source' <<< "$contents" || {
                     echo "The staged plugin binary is missing from the payload:" >&2
                     sed -n '1,60p' <<< "$contents" >&2
                     exit 1; }
@@ -261,7 +261,7 @@ jobs:
               if: matrix.e2e
               run: |
                   sudo apt-get install -y --no-install-recommends ffmpeg
-                  ./test/e2e.sh build/obs-srtla-source.so
+                  ./test/e2e.sh build/ctrlirl-obs-srtla-source.so
 
             # Laid out as a per-user OBS plugin (see README, Install into OBS on Linux).
             - name: Package (Linux)
@@ -269,17 +269,17 @@ jobs:
               run: |
                   set -euo pipefail
                   cmake --install build --prefix staging
-                  plugin=package/obs-srtla-source
+                  plugin=package/ctrlirl-obs-srtla-source
                   mkdir -p "$plugin/bin/64bit" "$plugin/data"
-                  cp build/obs-srtla-source.so "$plugin/bin/64bit/"
-                  cp -r staging/share/obs/obs-plugins/obs-srtla-source/. "$plugin/data/"
+                  cp build/ctrlirl-obs-srtla-source.so "$plugin/bin/64bit/"
+                  cp -r staging/share/obs/obs-plugins/ctrlirl-obs-srtla-source/. "$plugin/data/"
                   archive="dist/${{ matrix.artifact }}-$PLUGIN_VERSION.tar.gz"
                   mkdir -p dist
-                  tar -czf "$archive" -C "$(pwd)/package" obs-srtla-source
+                  tar -czf "$archive" -C "$(pwd)/package" ctrlirl-obs-srtla-source
                   # List into a variable before grepping: `tar | grep -q` exits
                   # early and, under pipefail, the still-writing tar dies on EPIPE.
                   contents="$(tar -tzf "$archive")"
-                  grep -q 'bin/64bit/obs-srtla-source.so$' <<< "$contents"
+                  grep -q 'bin/64bit/ctrlirl-obs-srtla-source.so$' <<< "$contents"
                   grep -q 'data/locale/en-US.ini$' <<< "$contents"
 
             - name: Install NSIS (Windows)
@@ -299,8 +299,8 @@ jobs:
                   if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
                   cmake --build --preset windows-x64 --config Release --parallel
                   if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-                  if (-not (Test-Path build_x64\Release\obs-srtla-source.dll)) {
-                    throw 'The build did not produce obs-srtla-source.dll'
+                  if (-not (Test-Path build_x64\Release\ctrlirl-obs-srtla-source.dll)) {
+                    throw 'The build did not produce ctrlirl-obs-srtla-source.dll'
                   }
 
             # NSIS installer plus a ZIP laid out like the OBS Studio folder.
@@ -312,16 +312,16 @@ jobs:
                   if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
                   cmake --install build_x64 --config Release --prefix staging
                   if ($LASTEXITCODE -ne 0) { throw 'Install staging failed' }
-                  if (-not (Test-Path staging\obs-plugins\64bit\obs-srtla-source.dll)) {
-                    throw 'The staged plugin is missing obs-srtla-source.dll'
+                  if (-not (Test-Path staging\obs-plugins\64bit\ctrlirl-obs-srtla-source.dll)) {
+                    throw 'The staged plugin is missing ctrlirl-obs-srtla-source.dll'
                   }
-                  if (-not (Test-Path staging\data\obs-plugins\obs-srtla-source\locale\en-US.ini)) {
+                  if (-not (Test-Path staging\data\obs-plugins\ctrlirl-obs-srtla-source\locale\en-US.ini)) {
                     throw 'The staged plugin is missing locale data'
                   }
                   New-Item -ItemType Directory -Force dist | Out-Null
                   $base = "${{ matrix.artifact }}-$env:PLUGIN_VERSION"
                   Compress-Archive -Path staging\* -DestinationPath "dist\$base.zip"
-                  Move-Item "release\obs-srtla-source-$env:PLUGIN_VERSION-windows-x64-installer.exe" "dist\$base-installer.exe"
+                  Move-Item "release\ctrlirl-obs-srtla-source-$env:PLUGIN_VERSION-windows-x64-installer.exe" "dist\$base-installer.exe"
                   Get-ChildItem dist
 
             - uses: actions/upload-artifact@v7
@@ -338,7 +338,7 @@ jobs:
             - uses: actions/download-artifact@v8
               with:
                   path: artifacts
-                  pattern: obs-srtla-source-*
+                  pattern: ctrlirl-obs-srtla-source-*
                   merge-multiple: true
 
             - name: Generate checksums

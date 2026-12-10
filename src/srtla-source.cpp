@@ -33,7 +33,7 @@ extern "C" {
 #include <thread>
 
 OBS_DECLARE_MODULE()
-OBS_MODULE_USE_DEFAULT_LOCALE("obs-srtla-source", "en-US")
+OBS_MODULE_USE_DEFAULT_LOCALE("ctrlirl-obs-srtla-source", "en-US")
 
 namespace {
 
@@ -974,7 +974,7 @@ void source_defaults(obs_data_t* settings) {
 // Designated initializers are C++20; MSVC rejects them in C++17 mode.
 obs_source_info make_source_info() {
     obs_source_info info{};
-    info.id = "srtla_source";
+    info.id = "ctrlirl_srtla_source";
     info.type = OBS_SOURCE_TYPE_INPUT;
     info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO;
     info.get_name = source_get_name;
