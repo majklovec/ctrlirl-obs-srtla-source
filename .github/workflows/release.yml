@@ -130,7 +130,9 @@ jobs:
             - name: Provision OBS development environment (macOS)
               id: obs-deps
               if: matrix.platform == 'macos'
-              uses: norihiro/obs-studio-devel-action@4d9bd843ff3f720432ccab26bf913f1435bc6618
+              # v3 branch tip; the previously pinned pre-v3 commit stalls on the
+              # dependency download on the current macOS runners.
+              uses: norihiro/obs-studio-devel-action@5b477bbc2baaef23f91edb044bf1bb2b793991e2
               with:
                   obs: "31"
                   qt: true
