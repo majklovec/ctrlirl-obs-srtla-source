@@ -263,7 +263,9 @@ jobs:
                   sudo apt-get install -y --no-install-recommends ffmpeg
                   ./test/e2e.sh build/ctrlirl-obs-srtla-source.so
 
-            # Laid out as a per-user OBS plugin (see README, Install into OBS on Linux).
+            # A per-user tarball laid out like the OBS plugin directory (the
+            # README install path for native installs) plus a .deb for system
+            # installations (see scripts/package-deb.sh).
             - name: Package (Linux)
               if: matrix.platform == 'linux'
               run: |
@@ -281,6 +283,26 @@ jobs:
                   contents="$(tar -tzf "$archive")"
                   grep -q 'bin/64bit/ctrlirl-obs-srtla-source.so$' <<< "$contents"
                   grep -q 'data/locale/en-US.ini$' <<< "$contents"
+
+                  deb="dist/${{ matrix.artifact }}-$PLUGIN_VERSION.deb"
+                  ./scripts/package-deb.sh -B build -o "$deb" -v "$PLUGIN_VERSION"
+                  # The .deb must carry the module into the multiarch system
+                  # plugin directory and its data into the shared OBS tree,
+                  # tagged with the Debian architecture of the runner.
+                  expected_arch=amd64
+                  multiarch=x86_64-linux-gnu
+                  if [[ "${{ runner.arch }}" == "ARM64" ]]; then
+                      expected_arch=arm64
+                      multiarch=aarch64-linux-gnu
+                  fi
+                  deb_files="$(dpkg-deb --fsys-tarfile "$deb" | tar -t)"
+                  grep -q "^\./usr/lib/$multiarch/obs-plugins/ctrlirl-obs-srtla-source\.so\$" <<< "$deb_files"
+                  grep -q '^\./usr/share/obs/obs-plugins/ctrlirl-obs-srtla-source/locale/en-US\.ini$' <<< "$deb_files"
+                  grep -q '^\./usr/share/obs/obs-plugins/ctrlirl-obs-srtla-source/licenses/LICENSE-srtla\.txt$' <<< "$deb_files"
+                  control="$(dpkg-deb --info "$deb")"
+                  grep -q "^ Package: ctrlirl-obs-srtla-source$" <<< "$control"
+                  grep -q "^ Version: $PLUGIN_VERSION$" <<< "$control"
+                  grep -q "^ Architecture: $expected_arch$" <<< "$control"
 
             - name: Install NSIS (Windows)
               if: matrix.platform == 'windows'

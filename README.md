@@ -291,8 +291,25 @@ bun test test/websocket.test.ts
 These steps are for a native Linux OBS installation. Flatpak and Snap builds
 are sandboxed and need a package-specific plugin installation method.
 
-After building, install the module and its locale files (English and Czech)
-into the per-user OBS plugin directory:
+For a system-wide installation on Debian or Ubuntu systems, install the
+release `.deb` matching your architecture (`amd64` for x86_64, `arm64` for
+aarch64 boards) or build one yourself with
+`./scripts/package-deb.sh` (it reads the version from `buildspec.json` and
+writes `release/ctrlirl-obs-srtla-source-linux-<arch>-<version>.deb`):
+
+```sh
+sudo apt install ./ctrlirl-obs-srtla-source-linux-x86_64-<version>.deb
+```
+
+The package installs the module into the multiarch OBS plugin directory
+(`usr/lib/<triplet>/obs-plugins/`) and its locale and license files under
+`usr/share/obs/obs-plugins/`, like the OBS plugin packages of the distros.
+It declares no dependencies beyond the C and C++ runtime, because a loaded
+plugin only needs the libobs, FFmpeg and OpenSSL libraries OBS itself brings
+along. Remove it with `sudo apt remove ctrlirl-obs-srtla-source`.
+
+For a per-user installation, build first (see above), then install the module
+and its locale files (English and Czech) into the per-user OBS plugin directory:
 
 ```sh
 PLUGIN_DIR="$HOME/.config/obs-studio/plugins/ctrlirl-obs-srtla-source"
